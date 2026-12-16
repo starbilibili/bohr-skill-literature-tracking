@@ -1,0 +1,35 @@
+{
+  "primary_incremental_clock": "indexed_date",
+  "publication_clock": "published_date",
+  "default_lookback_days": 14,
+  "utc_boundary_mode": "closed_open_with_snapshot_dedup",
+  "default_boundary": "[start, end]",
+  "keys": [
+    "doi_norm",
+    "arxiv_base_id",
+    "pmid_norm",
+    "pmcid_norm",
+    "title_norm+first_author+year"
+  ],
+  "arxiv": "(\\d{4}\\.\\d{4,5}|[a-z-]+(?:\\.[a-z-]+)?/\\d{7})(?:v(\\d+))?",
+  "doi": "10\\.\\d{4,}/[^\\s\"<>]+",
+  "jaccard": 0.92,
+  "year_gap": 2,
+  "authority": [
+    "retraction_notice",
+    "version_of_record",
+    "erratum_or_revision",
+    "preprint_latest",
+    "preprint_v1"
+  ],
+  "merge": "strong identifiers before title; suppress unchanged history",
+  "retry": {
+    "key": "sha256(window_id + canonical_work_id + lifecycle_category)",
+    "attempts": 3,
+    "backoff_seconds": [
+      60,
+      300,
+      900
+    ]
+  }
+}

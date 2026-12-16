@@ -1,0 +1,72 @@
+{
+  "message": {
+    "items": [
+      {
+        "title": [
+          "Café photon quantum memory"
+        ],
+        "DOI": "10.1000/new.2026",
+        "author": [
+          {
+            "family": "Müller",
+            "given": "Eva"
+          }
+        ],
+        "type": "journal-article",
+        "container-title": [
+          "Synthetic Letters"
+        ],
+        "issued": {
+          "date-parts": [
+            [
+              2026,
+              3,
+              2
+            ]
+          ]
+        },
+        "indexed": {
+          "date-time": "2026-03-04T00:00:00Z"
+        },
+        "abstract": "Storage of single photons",
+        "reference": [
+          {
+            "unstructured": "Forbidden external citation"
+          }
+        ]
+      },
+      {
+        "title": [
+          "Spin quantum memory journal edition"
+        ],
+        "type": "journal-article",
+        "DOI": "10.1000/vor.2026.088",
+        "relation": {
+          "has-preprint": [
+            {
+              "id": "2411.08812v1"
+            }
+          ]
+        }
+      },
+      {
+        "title": [
+          "Known quantum memory spin"
+        ],
+        "DOI": "10.1000/seen.2025.01"
+      },
+      {
+        "title": [
+          "Retraction: spin quantum memory"
+        ],
+        "DOI": "10.1000/notice",
+        "update-to": [
+          {
+            "DOI": "10.1000/retract.2025.09",
+            "type": "retraction"
+          }
+        ]
+      }
+    ]
+  }
+}

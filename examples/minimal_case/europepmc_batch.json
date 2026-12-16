@@ -1,0 +1,28 @@
+{
+  "resultList": {
+    "result": [
+      {
+        "title": "Photon quantum memory in glass",
+        "doi": "10.1000/late",
+        "firstPublicationDate": "2025-11-10",
+        "firstIndexDate": "2026-03-05",
+        "pmid": "12345",
+        "authorString": "Na J"
+      },
+      {
+        "title": "Café photon quantum memory",
+        "doi": "10.1000/new.2026",
+        "authorList": {
+          "author": [
+            {
+              "lastName": "Muller"
+            }
+          ]
+        }
+      },
+      {
+        "title": "Quantum memory spin register"
+      }
+    ]
+  }
+}

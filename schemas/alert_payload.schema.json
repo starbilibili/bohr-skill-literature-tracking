@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "alert_rationales": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/alert"
+      }
+    },
+    "excluded_or_suppressed_notes": {
+      "type": "array"
+    },
+    "feed_issue_disclosures": {
+      "type": "array"
+    },
+    "human_review_items": {
+      "type": "array"
+    },
+    "claims": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/claim"
+      }
+    },
+    "uncertainty": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1
+    },
+    "contract_values": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "alert_rationales",
+    "excluded_or_suppressed_notes",
+    "feed_issue_disclosures",
+    "human_review_items",
+    "claims",
+    "uncertainty",
+    "contract_values"
+  ],
+  "$defs": {
+    "alert": {
+      "type": "object",
+      "properties": {
+        "canonical_work_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "screening_rationale": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence_anchor": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence_quote": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "canonical_work_id",
+        "screening_rationale",
+        "evidence_anchor",
+        "evidence_quote"
+      ]
+    },
+    "claim": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "anchor": {
+          "type": "string",
+          "minLength": 1
+        },
+        "quote": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "id",
+        "category",
+        "text",
+        "anchor",
+        "quote"
+      ]
+    }
+  }
+}

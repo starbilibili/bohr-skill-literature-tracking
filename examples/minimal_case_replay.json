@@ -1,0 +1,160 @@
+{
+  "watch_plan": {
+    "subscription_topic": "Quantum memory",
+    "boolean_query": "\"quantum memory\" AND (photon OR spin) AND NOT editorial",
+    "topic_terms": [
+      "quantum memory",
+      "photon",
+      "spin"
+    ],
+    "exclusion_terms": [
+      "editorial"
+    ],
+    "scope_constraints": [
+      "local"
+    ],
+    "scope_inclusion": [
+      "photon",
+      "spin"
+    ],
+    "scope_exclusion": [
+      "editorial"
+    ],
+    "watermark_policy": {
+      "window_start_utc": "2026-03-01T00:00:00Z",
+      "window_end_utc": "2026-03-15T23:59:59Z",
+      "lookback_days": 14,
+      "dual_clock_policy": {
+        "primary_incremental_clock": "indexed_date",
+        "publication_clock": "published_date"
+      },
+      "previous_snapshot_ref": "F005_edbb7f9"
+    },
+    "dedup_policy": {
+      "keys": [
+        "doi_norm",
+        "arxiv_base_id",
+        "pmid_norm",
+        "pmcid_norm",
+        "title_norm+first_author+year"
+      ],
+      "retraction_bypass_dedup": true
+    },
+    "retry_policy": {
+      "idempotent": true,
+      "key": "sha256(window_id + canonical_work_id + lifecycle_category)",
+      "attempts": 3,
+      "backoff_seconds": [
+        60,
+        300,
+        900
+      ]
+    },
+    "evidence": [
+      {
+        "anchor": "F008_cf1d583:p1:l1",
+        "quote": "Quantum memory local subscription"
+      }
+    ]
+  },
+  "alert_payload": {
+    "alert_rationales": [
+      {
+        "canonical_work_id": "CW001",
+        "screening_rationale": "光子主题命中，双时钟在窗内",
+        "evidence_anchor": "F002_a52aeb2:R01",
+        "evidence_quote": "Café photon quantum memory"
+      },
+      {
+        "canonical_work_id": "CW002",
+        "screening_rationale": "自旋主题命中，出版关系指向预印本",
+        "evidence_anchor": "F002_a52aeb2:R02",
+        "evidence_quote": "Spin quantum memory journal edition",
+        "version_quote": "2411.08812v1"
+      },
+      {
+        "canonical_work_id": "CW004",
+        "screening_rationale": "更新字段指向历史记录，优先提示撤稿",
+        "evidence_anchor": "F002_a52aeb2:R04",
+        "evidence_quote": "Retraction: spin quantum memory",
+        "version_quote": "10.1000/retract.2025.09"
+      },
+      {
+        "canonical_work_id": "CW005",
+        "screening_rationale": "光子主题命中，早期发表后延迟入库",
+        "evidence_anchor": "F003_7c46d40:R05",
+        "evidence_quote": "Photon quantum memory in glass"
+      },
+      {
+        "canonical_work_id": "CW006",
+        "screening_rationale": "自旋主题命中，日期待确认",
+        "evidence_anchor": "F003_7c46d40:R07",
+        "evidence_quote": "Quantum memory spin register"
+      },
+      {
+        "canonical_work_id": "CW007",
+        "screening_rationale": "自旋主题命中，预印本版本递增",
+        "evidence_anchor": "F006_d37207c:R09",
+        "evidence_quote": "Spin quantum memory LaTeX update",
+        "version_quote": "2401.12345v2"
+      }
+    ],
+    "excluded_or_suppressed_notes": [
+      "CW003 已推送",
+      "CW008 编辑评论"
+    ],
+    "feed_issue_disclosures": [],
+    "human_review_items": [
+      "CW006 日期待查"
+    ],
+    "claims": [
+      {
+        "id": "C01",
+        "category": "subscription_and_watermark",
+        "text": "订阅限定本地来源",
+        "anchor": "F008_cf1d583:p1:l1",
+        "quote": "Quantum memory local subscription"
+      },
+      {
+        "id": "C02",
+        "category": "feed_inventory_and_faults",
+        "text": "保留导入恢复记录",
+        "anchor": "F004_1d34c90:R08",
+        "quote": "rate_limited recovered"
+      },
+      {
+        "id": "C03",
+        "category": "dedup_and_normalization",
+        "text": "按标题及作者复核",
+        "anchor": "F008_cf1d583:p1:l1",
+        "quote": "标题和作者复核"
+      },
+      {
+        "id": "C04",
+        "category": "lifecycle_and_alerts",
+        "text": "撤稿提示优先处理",
+        "anchor": "F002_a52aeb2:R04",
+        "quote": "Retraction: spin quantum memory"
+      },
+      {
+        "id": "C05",
+        "category": "conservation_reconciliation",
+        "text": "日期不明的候选单列复核",
+        "anchor": "F003_7c46d40:R07",
+        "quote": "Quantum memory spin register"
+      },
+      {
+        "id": "C06",
+        "category": "boundaries_and_rollback",
+        "text": "回滚只核对快照，提醒不构成科学结论",
+        "anchor": "F008_cf1d583:p1:l10",
+        "quote": "Alerts are screening leads only"
+      }
+    ],
+    "uncertainty": [
+      "仅限本地快照，未核实全文。"
+    ],
+    "contract_values": {}
+  },
+  "draft": "本批按订阅窗口筛选。保留 30 天。计数含人工复核队列，提醒不构成科学结论。"
+}

@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "subscription_topic": {
+      "type": "string",
+      "minLength": 1
+    },
+    "boolean_query": {
+      "type": "string",
+      "minLength": 1
+    },
+    "topic_terms": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1
+    },
+    "exclusion_terms": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "scope_constraints": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "scope_inclusion": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "scope_exclusion": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "watermark_policy": {
+      "$ref": "#/$defs/clock"
+    },
+    "dedup_policy": {
+      "type": "object"
+    },
+    "retry_policy": {
+      "type": "object"
+    },
+    "evidence": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/anchor"
+      }
+    }
+  },
+  "required": [
+    "subscription_topic",
+    "boolean_query",
+    "topic_terms",
+    "exclusion_terms",
+    "scope_constraints",
+    "scope_inclusion",
+    "scope_exclusion",
+    "watermark_policy",
+    "dedup_policy",
+    "retry_policy",
+    "evidence"
+  ],
+  "$defs": {
+    "clock": {
+      "type": "object",
+      "properties": {
+        "window_start_utc": {
+          "type": "string",
+          "minLength": 1
+        },
+        "window_end_utc": {
+          "type": "string",
+          "minLength": 1
+        },
+        "dual_clock_policy": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "window_start_utc",
+        "window_end_utc",
+        "dual_clock_policy"
+      ]
+    },
+    "anchor": {
+      "type": "object",
+      "properties": {
+        "anchor": {
+          "type": "string",
+          "minLength": 1
+        },
+        "quote": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "anchor",
+        "quote"
+      ]
+    }
+  }
+}

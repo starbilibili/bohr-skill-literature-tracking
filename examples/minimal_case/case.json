@@ -1,0 +1,124 @@
+{
+  "case_id": "synthetic-watch",
+  "subscription_topic": "Quantum memory",
+  "boolean_query": "\"quantum memory\" AND (photon OR spin) AND NOT editorial",
+  "topic_terms": [
+    "quantum memory",
+    "photon",
+    "spin"
+  ],
+  "exclusion_terms": [
+    "editorial"
+  ],
+  "scope_constraints": [
+    "local"
+  ],
+  "scope_inclusion": [
+    "photon",
+    "spin"
+  ],
+  "scope_exclusion": [
+    "editorial"
+  ],
+  "window_start_utc": "2026-03-01T00:00:00Z",
+  "window_end_utc": "2026-03-15T23:59:59Z",
+  "lookback_days": 14,
+  "resources": [
+    {
+      "title": "fake"
+    }
+  ],
+  "datasets": [
+    {
+      "doi": "10.1000/control"
+    }
+  ],
+  "output_contract": {
+    "result_json": "result.json",
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "case_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "$ref": "#/$defs/alias"
+        },
+        "subscription_summary": {
+          "type": "object"
+        },
+        "watermark_window": {
+          "type": "object"
+        },
+        "conservation_summary": {
+          "type": "object"
+        },
+        "incremental_alerts": {
+          "type": "array"
+        },
+        "suppressed_and_filtered_summary": {
+          "type": "object"
+        },
+        "lifecycle_counts": {
+          "type": "object"
+        },
+        "feed_health_and_retries": {
+          "type": "object"
+        },
+        "reference_graph_links": {
+          "type": "array"
+        },
+        "next_watermark_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "claims": {
+          "type": "array"
+        },
+        "sources": {
+          "type": "array"
+        },
+        "uncertainty": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "change_records": {
+          "type": "array"
+        }
+      },
+      "required": [
+        "case_id",
+        "status",
+        "subscription_summary",
+        "watermark_window",
+        "conservation_summary",
+        "incremental_alerts",
+        "suppressed_and_filtered_summary",
+        "lifecycle_counts",
+        "feed_health_and_retries",
+        "reference_graph_links",
+        "next_watermark_ref",
+        "claims",
+        "sources",
+        "uncertainty",
+        "change_records"
+      ],
+      "$defs": {
+        "state": {
+          "type": "string",
+          "enum": [
+            "complete",
+            "partial"
+          ]
+        },
+        "alias": {
+          "$ref": "#/$defs/state"
+        }
+      }
+    }
+  }
+}

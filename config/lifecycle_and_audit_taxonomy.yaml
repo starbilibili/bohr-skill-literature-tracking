@@ -1,0 +1,75 @@
+{
+  "categories": [
+    "brand_new_publication",
+    "lagged_backfill_new_to_user",
+    "preprint_to_journal_upgrade",
+    "erratum_or_version_revision",
+    "retraction_or_withdrawal_alert",
+    "already_seen_duplicate",
+    "out_of_scope_noise"
+  ],
+  "pending": "missing_date_ambiguous",
+  "counts": [
+    "brand_new_count",
+    "lagged_backfill_count",
+    "preprint_upgrade_count",
+    "erratum_revision_count",
+    "retraction_alert_count",
+    "already_seen_suppressed_count",
+    "out_of_scope_noise_count",
+    "pending_date_review_count"
+  ],
+  "priority": [
+    "high_brand_new",
+    "medium_backfill",
+    "high_upgrade",
+    "medium_revision",
+    "critical_retraction",
+    "suppressed",
+    "filtered_noise",
+    "manual_review"
+  ],
+  "reasons": [
+    "CLOCK_NEW",
+    "CLOCK_LAGGED_BACKFILL",
+    "JOURNAL_UPGRADE",
+    "VERSION_CHANGED",
+    "RETRACTION_BYPASS",
+    "SEEN_UNCHANGED",
+    "SCOPE_OR_WINDOW",
+    "DATE_UNCERTAIN"
+  ],
+  "skip": [
+    "rubric",
+    "criteria",
+    "weights",
+    "output_contract",
+    "examples",
+    "schema",
+    "gold",
+    "scoring",
+    "resources",
+    "files",
+    "deliverables",
+    "inputs",
+    "artifacts",
+    "datasets"
+  ],
+  "whitelist": "(?<![a-z0-9])F\\d+_[a-f0-9]{7}(?::(?:[RH]\\d+|p\\d+:l\\d+))?|(?<![a-z0-9])(?:CW|[RHWPCAQSBF])\\d+(?![a-z0-9])|(?<!\\d)10\\.\\d{4,}/[a-z0-9._();:/-]+|(?<!\\d)(?:arxiv:\\s*)?(?:\\d{4}\\.\\d{4,5}|[a-z.-]+/\\d{7})(?:v\\d+)?(?!\\d)|(?:PMID|PMC(?:ID)?)[:： ]*(?:PMC)?\\d+|(?<!\\d)(?P<iso>(?:19|20)\\d\\d-\\d{2}-\\d{2}(?:[T ]\\d\\d:\\d\\d(?::\\d\\d(?:\\.\\d+)?)?(?:Z|[+-]\\d\\d:\\d\\d)?)?)(?!\\d)|(?<!\\d)(?P<zh>(?:(?:19|20)\\d\\d\\s*年\\s*)?\\d{1,2}\\s*月\\s*\\d{1,2}\\s*[日号])|(?<!\\d)(?:19|20)\\d\\d\\s*年|(?<![a-z])HTTP\\s*[:：]?\\s*[1-5]\\d\\d(?!\\d)|UTF-8|GB18030|CP1252|SHA-256|(?<!\\d)\\d+\\s*(?:天|days?\\b|d\\b|个来源|次重试|sources?\\b|retr(?:y|ies)\\b)|(?:重试\\s*\\d+\\s*次|lookback\\s*\\d+|(?:版本(?:号)?|version|(?<![a-z])v)\\s*\\d+(?:\\.\\d+)*)|(?<![\\d.])(?P<fraction>0\\.\\d+)(?![\\d.])|PM\\d+(?:\\.\\d+)?|pH\\s*\\d+(?:\\.\\d+)?(?:[-–]\\d+(?:\\.\\d+)?)?|(?-i:(?<![A-Za-z0-9])(?=[A-Za-z]*\\d)(?:[A-Z][a-z]?\\d*)+(?![A-Za-z0-9]))|(?<![\\d.])\\d+(?:\\.\\d+)?\\s*(?:[kmgµμnp]?Hz|[munpµμk]?m|[munpµμ]?s|[mk]?eV|[mk]?W|[mk]?g|°C|K|mol|Pa)(?![a-z0-9])",
+  "overclaim": "已证实(?:的)?科学结论|证明(?:了)?因果|提醒.{0,6}(?:=|是|即|作为|构成|等于|当作|视为|当成).{0,4}(?:科学)?结论|全网.{0,6}(?:实时|最新|覆盖|检索)|实时.{0,5}(?:覆盖|全网|抓取|检索)|全局(?:最新|新颖)|零漏检|已(?:经)?(?:阅读|精读|读完|读)(?:了)?全文|global (?:novelty|latest)|live (?:remote )?coverage|proves? causality|scientifically proven",
+  "negation": "(?:不|未|无|非|禁止|并非|不能|≠|no |not |never )[^，。；,;!?但却]{0,20}$",
+  "advisory": [
+    "partial_glyph_loss",
+    "noise_asset",
+    "duplicate_basename",
+    "skipped_symlink",
+    "ragged_rows",
+    "title_collision_distinct_works"
+  ],
+  "blocking": [
+    "invented_metadata",
+    "overclaim",
+    "count_mismatch",
+    "bad_quote"
+  ]
+}

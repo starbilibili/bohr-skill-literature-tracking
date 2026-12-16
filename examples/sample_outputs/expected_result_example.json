@@ -1,0 +1,10 @@
+{
+  "_example_notice": "ILLUSTRATIVE_SYNTHETIC_EXAMPLE_ONLY",
+  "case_id": "synthetic-watch",
+  "status": "complete",
+  "lifecycle_counts": {
+    "total_raw_candidates": 10,
+    "total_canonical_works": 8,
+    "total_alert_push_items": 5
+  }
+}

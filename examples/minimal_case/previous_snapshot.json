@@ -1,0 +1,19 @@
+{
+  "window_end": "2026-02-28T23:59:59Z",
+  "works": [
+    {
+      "arxiv_id": "2411.08812v1",
+      "type": "preprint"
+    },
+    {
+      "doi": "10.1000/seen.2025.01"
+    },
+    {
+      "doi": "10.1000/retract.2025.09"
+    },
+    {
+      "arxiv_id": "2401.12345v1",
+      "type": "preprint"
+    }
+  ]
+}
