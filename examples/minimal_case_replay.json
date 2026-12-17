@@ -119,7 +119,7 @@
         "id": "C02",
         "category": "feed_inventory_and_faults",
         "text": "保留导入恢复记录",
-        "anchor": "F004_1d34c90:R08",
+        "anchor": "F004_b0784af:R08",
         "quote": "rate_limited recovered"
       },
       {

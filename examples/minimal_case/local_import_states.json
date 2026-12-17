@@ -1,0 +1,17 @@
+{
+  "local_import_states": [
+    {
+      "title": "Cafe: PHOTON quantum memory!",
+      "author": "Muller, Eva",
+      "type": "JOUR",
+      "year": "2026",
+      "date": "2026",
+      "keywords": [
+        "photon"
+      ],
+      "status": "recovered",
+      "retry_count": 1,
+      "note": "rate_limited recovered retry_count=1"
+    }
+  ]
+}
