@@ -25,6 +25,7 @@ SEMANTIC_PROTECTED_KEYS = frozenset({
     "watermark_window",
     "subscription_summary",
     "suppressed_and_filtered_summary",
+    "reference_graph_links",
     "claims",
     "answers",
     "sources",
@@ -588,7 +589,7 @@ def _compact_feed_health(fh, level=1):
     abn_states = [s for s in states if _is_abnormal_health_state(s)]
     ok_states = [s for s in states if not _is_abnormal_health_state(s)]
     ok_cap = 15 if level == 1 else 5
-    abn_cap = len(abn_states) if level == 1 else min(len(abn_states), 60)
+    abn_cap = len(abn_states)
     kept_states = abn_states[:abn_cap] + ok_states[:ok_cap]
     if "states" in out:
         out["states"] = kept_states
@@ -702,11 +703,15 @@ def _attach_full_ref(cur, schema, notes, baseline_states):
     return True
 
 
-def _binary_search_prefix(cur, key, items, min_items, schema, notes, baseline_states, target_bytes):
+def _budget_bytes(obj, schema, check_complete_promotion=False):
+    return _max_status_bytes(obj, schema) if check_complete_promotion else result_bytes(obj)
+
+
+def _binary_search_prefix(cur, key, items, min_items, schema, notes, baseline_states, target_bytes, check_complete_promotion=False):
     lo = min(max(0, min_items), len(items))
     hi = len(items)
     snapshot_top = dict(cur)
-    if _try_set(cur, key, items[:hi], schema, notes, baseline_states) and _max_status_bytes(cur, schema) <= target_bytes:
+    if _try_set(cur, key, items[:hi], schema, notes, baseline_states) and _budget_bytes(cur, schema, check_complete_promotion) <= target_bytes:
         return True
     cur.clear()
     cur.update(snapshot_top)
@@ -715,7 +720,7 @@ def _binary_search_prefix(cur, key, items, min_items, schema, notes, baseline_st
         mid = (lo + hi) // 2
         snap = dict(cur)
         if _try_set(cur, key, items[:mid], schema, notes, baseline_states):
-            if _max_status_bytes(cur, schema) <= target_bytes:
+            if _budget_bytes(cur, schema, check_complete_promotion) <= target_bytes:
                 best = mid
                 lo = mid + 1
             else:
@@ -741,8 +746,10 @@ def compact_result(
     target_bytes=RESULT_TARGET_BYTES,
     threshold_bytes=RESULT_MAX_BYTES,
     protected_extra=(),
+    check_complete_promotion=False,
 ):
-    if _max_status_bytes(result, schema) <= threshold_bytes:
+    promo = bool(check_complete_promotion)
+    if _budget_bytes(result, schema, promo) <= threshold_bytes:
         return result, None, False
 
     full_result = copy.deepcopy(result)
@@ -754,7 +761,7 @@ def compact_result(
     faulty_assets = _faulty_asset_ids(cur)
 
     def under_budget():
-        return _max_status_bytes(cur, schema) <= target_bytes
+        return _budget_bytes(cur, schema, promo) <= target_bytes
 
     # Tier 1: Deduplicate and strip verbose fields while retaining 100% of items across all sections.
     if not under_budget() and isinstance(cur.get("missing_metadata_fields"), dict):
@@ -930,39 +937,41 @@ def compact_result(
         n_total_alerts = len(cur_alerts)
         n_cats = len({as_dict(x).get("lifecycle_category") for x in cur_alerts if as_dict(x).get("lifecycle_category")})
         floor_alerts = max(min_al, min(n_cats, n_total_alerts))
-        _binary_search_prefix(cur, "incremental_alerts", cur_alerts, floor_alerts, schema, notes, baseline_states, target_bytes)
+        _binary_search_prefix(cur, "incremental_alerts", cur_alerts, floor_alerts, schema, notes, baseline_states, target_bytes, promo)
         kept_alerts = len(cur.get("incremental_alerts", []))
         if kept_alerts < n_total_alerts and isinstance(cur.get("change_records"), list):
             note = f"compacted incremental_alerts {kept_alerts}/{n_total_alerts} salient-first (full in {INDEX_RESULT_FULL_REL})"
             if note not in cur["change_records"]:
                 _try_set(cur, "change_records", cur["change_records"] + [note], schema, notes, baseline_states)
 
-    # Emergency guard if residual oversized lists/strings remain (never drops protected keys).
+    # Emergency guard if residual oversized lists/strings remain (never drops protected keys or empties non-empty lists).
     for k in sorted(cur):
         if under_budget():
             break
         if k in ("case_id", "status", "result_full_ref") or k in protected:
             continue
         v = cur[k]
-        if isinstance(v, list):
+        if isinstance(v, list) and v:
             min_k, _ = _array_constraints(schema, k)
-            _binary_search_prefix(cur, k, v, min_k, schema, notes, baseline_states, target_bytes)
+            floor_k = max(min_k, min(len(v), 1))
+            _binary_search_prefix(cur, k, v, floor_k, schema, notes, baseline_states, target_bytes, promo)
         elif isinstance(v, str) and len(v) > 512 and k not in req_keys:
             _try_set(cur, k, _cap_str(v, 512), schema, notes, baseline_states)
 
-    if _max_status_bytes(cur, schema) > threshold_bytes:
+    if _budget_bytes(cur, schema, promo) > threshold_bytes:
         for lk in ("uncertainty", "change_records"):
-            if _max_status_bytes(cur, schema) <= threshold_bytes:
+            if _budget_bytes(cur, schema, promo) <= threshold_bytes:
                 break
             if isinstance(cur.get(lk), list) and len(cur[lk]) > 20:
                 min_k, _ = _array_constraints(schema, lk)
                 kept = cur[lk][-max(min_k, min(len(cur[lk]), 20)) :]
                 _try_set(cur, lk, kept, schema, notes, baseline_states)
-        if _max_status_bytes(cur, schema) > threshold_bytes and isinstance(cur.get("incremental_alerts"), list):
+        if _budget_bytes(cur, schema, promo) > threshold_bytes and isinstance(cur.get("incremental_alerts"), list):
             min_al, _ = _array_constraints(schema, "incremental_alerts")
-            _binary_search_prefix(cur, "incremental_alerts", cur["incremental_alerts"], min_al, schema, notes, baseline_states, threshold_bytes)
+            floor_al = max(min_al, min(len(cur["incremental_alerts"]), 1))
+            _binary_search_prefix(cur, "incremental_alerts", cur["incremental_alerts"], floor_al, schema, notes, baseline_states, threshold_bytes, promo)
 
-    require(_max_status_bytes(cur, schema) <= threshold_bytes, "compacted result exceeds budget")
+    require(_budget_bytes(cur, schema, promo) <= threshold_bytes, "compacted result exceeds budget")
     return cur, full_result, True
 
 
@@ -1025,6 +1034,7 @@ def build_bundle(w, inv, p, d, n, payload, r, s, draft, mapping, append):
         target_bytes=RESULT_TARGET_BYTES,
         threshold_bytes=RESULT_MAX_BYTES,
         protected_extra=protected_extra,
+        check_complete_promotion=(not faults),
     )
     cand = dict(
         result=result,
