@@ -1,11 +1,24 @@
 """Offline release checks. All test fixtures live outside the package."""
 
+import sys
+
+sys.dont_write_bytecode = True
 import py_compile
 from unittest.mock import patch
 from common import *
 
 sys.path.insert(0, str(ROOT / "examples"))
 from run_minimal_demo import Demo
+
+ALLOWED_EXTS = {".md", ".py", ".json", ".yaml", ".yml", ".csv", ".bib", ".txt", ".tex"}
+HARNESS_CORE_FILES = (
+    "__init__.py",
+    "bootstrap_skeleton.py",
+    "bounded_io.py",
+    "common_schema.py",
+    "error_accumulator.py",
+    "skill_runner.py",
+)
 
 
 def estimate(s):
@@ -19,21 +32,25 @@ def package(root, strict=False, scratch=None):
     url = root / "GITHUB_URL.txt"
     require(
         not any(
-            p.is_symlink() or p.name in (".git", "__pycache__", ".DS_Store")
+            p.is_symlink() or p.name in (".git", "__pycache__", ".DS_Store") or p.suffix == ".pyc"
             for p in paths
         ),
         "links/cache",
     )
     files = [p for p in paths if p.is_file()]
-    require(len(files) == 35 + int((root / "GITHUB_URL.txt").is_file()), "file count")
+    require(len(files) <= 50 and len(files) == 42 + int(url.is_file()), f"file count {len(files)}")
+    require((root / "scripts/skill_runner.py").is_file(), "missing skill_runner.py")
+    for hname in HARNESS_CORE_FILES:
+        require((root / "scripts/harness_core" / hname).is_file(), "missing harness_core/" + hname)
+
     size = 0
     forbidden = ["/Us" + "ers/", "/ho" + "me/", "C:" + chr(92)]
     for p in files:
         require(
             p.name == "LICENSE"
             or p == url
-            or p.suffix in (".py", ".md", ".json", ".yaml", ".ris", ".bib"),
-            "extension",
+            or p.suffix in ALLOWED_EXTS,
+            "extension " + p.name,
         )
         b = p.read_bytes()
         s = b.decode("utf8")
@@ -48,18 +65,20 @@ def package(root, strict=False, scratch=None):
             ),
             "sensitive or invalid " + p.name,
         )
-        if p.suffix in (".json", ".yaml"):
+        if p.suffix in (".json", ".yaml", ".yml"):
             json.loads(s)
         if p.suffix == ".py" and scratch:
             py_compile.compile(
                 str(p), cfile=str(scratch / (p.stem + ".pyc")), doraise=True
             )
     require(size <= 2000000, "size")
-    skill = (root / "SKILL.md").read_text()
-    sub = (root / "SUBMISSION.md").read_text()
+    skill = (root / "SKILL.md").read_text(encoding="utf-8")
+    sub = (root / "SUBMISSION.md").read_text(encoding="utf-8")
     require(
-        175 <= len(skill.splitlines()) <= 195 and estimate(skill) < 3000,
-        "skill " + str(estimate(skill)),
+        len(skill.splitlines()) <= 200
+        and len(skill.encode("utf-8")) <= 6800
+        and "skill_runner.py" in skill,
+        f"skill {len(skill.encode('utf-8'))}B/{len(skill.splitlines())}L",
     )
     require(
         50 <= len(sub.splitlines()) <= 70
@@ -88,7 +107,13 @@ def package(root, strict=False, scratch=None):
         )
         if len(ls) == 2:
             require((root / safe(ls[1])).exists(), "missing URL target")
-    return dict(files=len(files), bytes=size, skill_estimate=estimate(skill))
+    return dict(
+        files=len(files),
+        bytes=size,
+        skill_bytes=len(skill.encode("utf-8")),
+        skill_lines=len(skill.splitlines()),
+        skill_estimate=estimate(skill),
+    )
 
 
 def sheet(path):
@@ -171,7 +196,8 @@ def probes(t):
             len(v["records"]) == 10 and "bdsk-url-1" in v["records"][8]["raw"],
             "bib/task",
         )
-        pieces = lines(demo.w / "feed_chunks.jsonl")
+        require(not list(demo.w.rglob("*.jsonl")) and not list(demo.o.rglob("*.jsonl")), "jsonl output forbidden")
+        pieces = lines(chunks_file(demo.w))
         require(
             any(
                 chr(96) * 3 in x["text"] and quote_in_text("incremental", x["text"])

@@ -18,4 +18,4 @@ DOI 忽略前缀和尾标点，arXiv 去掉版本用于关联、保留版本用�
 |DATE_UNCERTAIN|日期不足，单列待审|
 
 同批多条仅选一个代表，其余计入合并数。破损且无标识与标题的行留在拒收账。
-复核时按 merged_raw_ids 追到 feed_chunks.jsonl。版本信息用原字段引句，核对历史版本和更新方向。
+复核时按 merged_raw_ids 追到 feed_chunks.json。版本信息用原字段引句，核对历史版本和更新方向。

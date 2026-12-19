@@ -276,9 +276,14 @@ def main():
     require(case_path.is_relative_to(i) and task.is_relative_to(i), "external control")
     case = as_dict(load(case_path))
     cid = case.get("case_id")
-    write(
-        o / "result.json",
-        dict(case_id=cid, status="partial", uncertainty=["inventory pending"]),
+    schema, _ = contract(case)
+    bootstrap_outputs(
+        w,
+        o,
+        {"case_id": cid, "assets": [{"asset_id": "A000", "path": case_path.name}], "tables": []},
+        schema,
+        current_step="inventory",
+        next_cmd='python3 -B "$S/scripts/skill_runner.py" plan --work "$W" --emit-skeleton',
     )
     exclude = [safe(v) for v in as_list(a.exclude) if v != "."]
     manifest = list(scan(i, exclude))
@@ -631,7 +636,7 @@ def main():
             if case.get(k):
                 visit(case[k])
                 break
-    write_lines(w / "feed_chunks.jsonl", pieces)
+    write_lines(w / "feed_chunks.json", pieces)
     inv = dict(
         input=str(i),
         output=str(o),
@@ -642,7 +647,7 @@ def main():
         task_sha256=sha(task)
         if task.exists() and task.stat().st_mode & 0o444
         else None,
-        chunks_sha256=sha(w / "feed_chunks.jsonl"),
+        chunks_sha256=sha(w / "feed_chunks.json"),
         assets=assets,
         records=rows,
         previous_snapshot=history,
@@ -680,16 +685,27 @@ def main():
         )
     )
     write(w / "watch_digest.md", brief.encode()[:1900].decode("utf8", "ignore"))
-    write(
-        o / "result.json",
-        dict(
+    if not (w / "candidate.json").exists():
+        partial_stub = dict(
             case_id=cid,
-            status="partial",
             sources=assets,
-            uncertainty=issues + ["screening pending"],
+            uncertainty=[dump(x) if isinstance(x, dict) else str(x) for x in issues] + ["screening pending"],
+            change_records=["inventory: scanned local feeds"],
             total_raw_candidates=len(rows),
-        ),
-    )
+        )
+        projected_stub = prune_closed(with_status(partial_stub, schema, False), schema, schema)
+        if validate_against_contract(projected_stub, schema):
+            bootstrap_outputs(
+                w,
+                o,
+                {"case_id": cid, "assets": [{"asset_id": x["asset_id"], "path": x["relpath"]} for x in assets], "tables": []},
+                schema,
+                errors=[f"{x.get('asset_id')}:{x.get('code')}" for x in issues],
+                current_step="inventory",
+                next_cmd='python3 -B "$S/scripts/skill_runner.py" plan --work "$W" --emit-skeleton',
+            )
+        else:
+            write(o / "result.json", projected_stub)
     trace(w, "watch_inventory", manifest, inv)
     print(brief[:370])
 

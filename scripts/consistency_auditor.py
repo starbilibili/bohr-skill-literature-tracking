@@ -1,5 +1,51 @@
 from contract_compiler import *
 from watch_inventory import scan
+from harness_core.skill_runner import STEPS, StateManager
+
+
+GATE_HINTS = {
+    1: "Restore sealed stage artifacts and rerun delta_dedup_and_lifecycle --rollback-verify.",
+    2: "Rerun watermark_and_query_auditor and delta_dedup_and_lifecycle so rules/clusters match.",
+    3: "Re-project result.json against case output_contract via contract_compiler.",
+    4: "Fix unverified counts/quotes/overclaims in alert_payload/draft, then reconcile and recompile.",
+    5: "Recompile so CSV exports, next_watermark_snapshot.json, and repro_watch_run.py match.",
+    6: "Recompile report.md with --append-missing-claims so all claim chains are present.",
+    7: "Keep tool_trace.json complete and verify rollback_verification.json.",
+    8: "Regenerate final_reply_brief.md (<=400 tokens) and honest status.",
+}
+
+
+def _sync_state(w, inv, o, status, ok, notes, errors, passed):
+    try:
+        mgr = StateManager(w)
+        if not ok and not mgr.exists():
+            return
+        mgr.init_or_load(
+            skill_dir=ROOT,
+            input_dir=Path(inv["input"]),
+            output_dir=o,
+            case_id=inv["case_id"],
+        )
+        if ok:
+            st = mgr.record_step_ok(
+                "audit",
+                artifacts={"gate_report": "gate_report.json"},
+                next_cmd="",
+                status=status,
+                advisory_issues=list(notes)[:20],
+                case_id=inv["case_id"],
+            )
+            st["completed_steps"] = list(STEPS)
+            mgr.save(st)
+        else:
+            acc = ErrorAccumulator("audit")
+            for msg in errors:
+                parts = msg.split(" ", 2)
+                gnum = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+                acc.add(f"GATE_{gnum or 0}", msg, path="$", fix_hint=GATE_HINTS.get(gnum, "Inspect gate_report.json."))
+            mgr.record_step_fail("audit", acc, next_cmd='python3 -B "$S/scripts/skill_runner.py" status --work "$W"')
+    except (OSError, ValueError, KeyError):
+        pass
 
 
 def main():
@@ -38,7 +84,7 @@ def main():
         r = load(w / "reconciled_alerts.json")
         payload = load(w / "alert_payload.json")
         success = not limits(inv, d)
-        logs = lines(w / "tool_trace.jsonl")
+        logs = lines(trace_file(w))
         manifest = load(w / "snapshot_manifest.json")
         inventory(w)
         require(
@@ -126,6 +172,25 @@ def main():
         require(
             proc.returncode == 0 and digest(d).encode() in proc.stdout, "replay failed"
         )
+        full_ref = out.get("result_full_ref")
+        full_path = o / INDEX_RESULT_FULL_REL
+        if full_ref is not None or full_path.exists():
+            require(
+                (full_ref is None or full_ref == INDEX_RESULT_FULL_REL)
+                and full_path.is_file(),
+                "result_full index drift",
+            )
+            full_p = readable(full_path)
+            require(full_p.stat().st_size <= OUTPUT_MAX_FILE_BYTES, "result_full size")
+            full_obj = as_dict(load(full_p))
+            require(full_obj.get("case_id") == inv["case_id"], "result_full case_id")
+            require(
+                not validate_against_contract(
+                    with_status(full_obj, schema, success), schema, notes
+                ),
+                "result_full contract",
+            )
+        require(sum(1 for _ in o.rglob("*")) <= OUTPUT_MAX_FILES, "output file count")
 
     def sixth():
         text = readable(o / FILES[1]).read_text()
@@ -202,7 +267,8 @@ def main():
         require(not overclaim_scan(text), "brief overclaim")
         require(
             text
-            and len(text) <= 2500
+            and len(text) <= BRIEF_MAX_CHARS
+            and estimate_tokens(text) <= BRIEF_MAX_TOKENS
             and text
             in [
                 brief(p, r["conservation_summary"], s)
@@ -222,30 +288,102 @@ def main():
         or out
         or dict(case_id=inv.get("case_id"), uncertainty=["missing candidate"])
     )
+    fallback_schema = load(ROOT / "schemas/result_fallback.schema.json")
     try:
+        eff_schema = schema or fallback_schema
         final = (
-            downgrade(result, schema, errors)
+            downgrade(result, eff_schema, errors)
             if errors
-            else with_status(result, schema, success)
+            else with_status(result, eff_schema, success)
         )
     except Exception:
-        final = downgrade(result, {}, errors)
-    status = "complete" if success and not errors else "partial"
+        final = downgrade(result, fallback_schema, errors)
+    ok = not errors
+    status = "complete" if success and ok else "partial"
+    advisory = notes + as_list(cand.get("advisory_issues")) + as_list(as_dict(cand.get("lock")).get("advisory_issues"))
     record = dict(
         gates_passed=passed,
+        gates_passed_count=len(passed),
+        gates_total=8,
+        gates={str(j): (j in passed) for j in range(1, 9)},
+        ok=ok,
         status=status,
         blocking_issues=errors,
-        advisory_issues=notes + as_list(cand.get("advisory_issues"))
-        + as_list(as_dict(cand.get("lock")).get("advisory_issues")),
+        advisory_issues=advisory,
+        fix_hints=[
+            GATE_HINTS.get(j, "Inspect gate_report.json")
+            for j in range(1, 9)
+            if j not in passed
+        ],
         candidate_sha256=digest(cand),
     )
+    if result_bytes(final) > RESULT_MAX_BYTES:
+        full_p = o / INDEX_RESULT_FULL_REL
+        if not full_p.exists() and result_bytes(result) <= OUTPUT_MAX_FILE_BYTES:
+            write(full_p, result)
+        final, _, _ = compact_result(
+            final,
+            eff_schema,
+            notes,
+            target_bytes=RESULT_MAX_BYTES,
+            threshold_bytes=RESULT_MAX_BYTES,
+        )
+        if not errors:
+            final = with_status(final, eff_schema, success)
+    full_p = o / INDEX_RESULT_FULL_REL
+    if full_p.is_file():
+        full_obj = as_dict(load(full_p))
+        try:
+            full_final = (
+                downgrade(full_obj, eff_schema, errors)
+                if errors
+                else with_status(full_obj, eff_schema, success)
+            )
+        except Exception:
+            full_final = downgrade(full_obj, fallback_schema, errors)
+        if result_bytes(full_final) <= OUTPUT_MAX_FILE_BYTES:
+            write(full_p, full_final)
     write(w / "gate_report.json", record)
+    write(o / "gate_report.json", record)
     write(o / FILES[0], final)
     if p and r:
         write(o / FILES[5], brief(p, r["conservation_summary"], status))
+    diag_path = w / "partial_diagnostics.json"
+    diag = load(diag_path) if diag_path.is_file() else {}
+    if ok:
+        diag.update(
+            stage="audit",
+            case_id=inv["case_id"],
+            status=status,
+            pipeline_status="complete",
+            superseded_by="audit_pass" if status == "complete" else "audit_honest_partial",
+            gates_passed=len(passed),
+            gates_total=8,
+            blocking_issues=[],
+            advisory_issues=advisory[:20],
+            uncomputed_required_fields=[],
+            bootstrap_only=False,
+            bootstrap_placeholder_only=False,
+            result_fallback=False,
+            next_cmd="" if status == "complete" else 'python3 -B "$S/scripts/skill_runner.py" status --work "$W"',
+            timestamp=now(),
+        )
+    else:
+        diag.update(
+            stage="audit",
+            case_id=inv["case_id"],
+            status="partial",
+            pipeline_status="blocked",
+            gates_passed=len(passed),
+            gates_total=8,
+            blocking_issues=errors[:20],
+            timestamp=now(),
+        )
+    write(diag_path, diag)
+    _sync_state(w, inv, o, status, ok, advisory, errors, passed)
     trace(w, "consistency_auditor", cand, record)
-    if not errors:
-        write(o / FILES[4], lines(w / "tool_trace.jsonl"))
+    if ok:
+        write(o / FILES[4], lines(trace_file(w)))
     print(dump(record)[:480])
     if errors:
         sys.exit(2)

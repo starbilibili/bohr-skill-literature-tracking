@@ -1,4 +1,31 @@
+import copy
 from alert_and_evidence_reconciler import *
+from harness_core.common_schema import property_specs
+
+RESULT_MAX_BYTES = 72_000
+RESULT_TARGET_BYTES = 64_000
+OUTPUT_MAX_FILES = 200
+OUTPUT_MAX_FILE_BYTES = 20 * 1024 * 1024
+INDEX_DIR_NAME = "_index"
+INDEX_RESULT_FULL_REL = "_index/result_full.json"
+CORE_PROTECTED_KEYS = frozenset({
+    "case_id",
+    "status",
+    "summary",
+    "conservation_summary",
+    "lifecycle_counts",
+    "next_watermark_ref",
+    "uncertainty",
+    "change_records",
+})
+ALERT_LIFECYCLE_ORDER = (
+    "retraction_or_withdrawal_alert",
+    "preprint_to_journal_upgrade",
+    "erratum_or_version_revision",
+    "brand_new_publication",
+    "lagged_backfill_new_to_user",
+    "missing_date_ambiguous",
+)
 
 ALERT_FIELDS = "alert_id canonical_work_id lifecycle_category alert_priority title authors doi arxiv_id published_date indexed_date clock_basis source_feeds version_chain_from version_chain_to relevance_tier screening_rationale evidence_anchor evidence_quote missing_metadata_fields human_review_required reason_codes linked_claims".split()
 AUDIT_FIELDS = "raw_record_id source_asset_id source_feed_type raw_title raw_doi raw_arxiv_id raw_published_date raw_indexed_date normalized_dedup_key canonical_work_id snapshot_match_status lifecycle_classification disposition_action suppress_push reason_codes linked_alert_id uncertainty_flags".split()
@@ -70,61 +97,121 @@ def export(inv, p, d, n, r):
 
 
 def chain(x):
-    return f"[{x['id']}] {x['text']} [{compact([x['anchor']] + as_list(x.get('anchors')))}]"
+    return f"[{x['id']}] {x['text']} [{compact([x.get('anchor')] + as_list(x.get('anchors')))}]"
+
+
+def _flat(v):
+    if isinstance(v, list):
+        return "、".join(_flat(x) for x in v) if v else "—"
+    if isinstance(v, dict):
+        return "；".join(f"{k}={_flat(val)}" for k, val in v.items()) if v else "—"
+    if v is None or v == "":
+        return "—"
+    return str(v)
+
+
+def _table(headers, rows):
+    if not rows:
+        return "_(无)_"
+    esc = lambda x: str(x).replace("|", "\\|").replace("\n", " ")
+    head = "| " + " | ".join(esc(h) for h in headers) + " |"
+    sep = "|" + "---|" * len(headers)
+    body = ["| " + " | ".join(esc(_flat(c)) for c in row) + " |" for row in rows]
+    return "\n".join([head, sep, *body])
 
 
 def report(inv, p, d, r, draft, s, append, rollback):
+    wm = p["watermark_policy"]
+    wm_rows = [[k, _flat(v)] for k, v in wm.items()]
+    asset_rows = [
+        [
+            x["asset_id"],
+            x["relpath"],
+            x.get("role", "—"),
+            x.get("format", "—"),
+            x.get("records", 0),
+            x.get("encoding") or x.get("extractor") or x.get("issue") or "ok",
+        ]
+        for x in inv["assets"]
+    ]
+    issue_rows = [
+        [x.get("asset_id", "batch"), x.get("code", "—"), x.get("severity", "—")]
+        for x in inv["issues"]
+    ]
+    health_rows = [
+        [
+            x.get("asset_id", "—"),
+            "是" if x.get("resolved") else "否",
+            _flat(x.get("state")),
+        ]
+        for x in inv["feed_health_states"]
+    ]
+    missing_rows = [
+        [cid, _flat(fields)]
+        for cid, fields in sorted(r["missing_metadata_fields"].items())
+        if fields
+    ]
+    cluster_rows = [
+        [
+            x["canonical_work_id"],
+            compact(x["merged_raw_ids"]),
+            x["lifecycle_category"],
+            f"{x['version_chain_from'] or '—'} → {x['version_chain_to'] or '—'}",
+            _flat(x.get("reason_codes")),
+            x.get("clock_basis", "—"),
+        ]
+        for x in d["clusters"]
+    ]
+    adv_lines = [
+        f"- {_flat(item)}" for item in d["advisory_issues"]
+    ] or ["- 无提示性异常。"]
+    alert_lines = [
+        f"- {x['canonical_work_id']} {x['title']} · {x['screening_rationale']}（原因: {_flat(x['reason_codes'])}）[{x['evidence_anchor']}] “{x['evidence_quote']}”"
+        for x in r["alerts"]
+    ] or ["- 本窗口无拟提醒或待复核条目。"]
+    ans_lines = [
+        f"- [{a.get('id', 'Q')}] {a.get('text', '')} [{compact([a.get('anchor')] + as_list(a.get('anchors')))}] “{a.get('quote', '')}”"
+        for a in r["answers"]
+    ] or ["- 无额外工单问答。"]
+    unc_lines = [f"- {_flat(u)}" for u in r["uncertainty"]]
+    review_ids = "、".join(
+        x["canonical_work_id"] for x in r["alerts"] if x["human_review_required"]
+    ) or "无"
+    rb_line = (
+        f"- --rollback-verify：verified={rollback.get('verified', False)}，"
+        f"hash_match_rate={rollback.get('hash_match_rate', 0)}，"
+        f"delta_sha256={rollback.get('delta_sha256', '—')}，"
+        f"original_sha256={rollback.get('original_sha256', '—')}"
+    )
+
     sections = [
         "订阅与双时钟\n"
-        + p["subscription_topic"]
-        + "\n"
-        + p["boolean_query"]
-        + "\n"
-        + dump(p["watermark_policy"])
-        + "\n"
-        + draft,
+        + f"- 订阅主题：{p['subscription_topic']}\n- 检索式：`{p['boolean_query']}`\n\n"
+        + _table(["水位参数", "取值"], wm_rows)
+        + ("\n\n" + draft if draft else ""),
         "来源与缺失\n"
-        + "\n".join(
-            x["asset_id"] + " " + x["relpath"] + " " + str(x.get("records", ""))
-            for x in inv["assets"]
-        )
-        + "\n"
-        + dump(inv["issues"])
-        + "\n"
-        + dump(inv["feed_health_states"])
-        + "\n"
-        + dump(r["missing_metadata_fields"]),
-        "归并与版本链\n强标识优先，弱匹配核对作者、年份和标题。\n"
-        + "\n".join(
-            x["canonical_work_id"]
-            + " "
-            + compact(x["merged_raw_ids"])
-            + " "
-            + x["lifecycle_category"]
-            + " "
-            + x["version_chain_from"]
-            + " → "
-            + x["version_chain_to"]
-            for x in d["clusters"]
-        )
-        + "\n"
-        + dump(d["advisory_issues"]),
+        + _table(["资产ID", "路径", "角色", "格式", "记录数", "编码/状态"], asset_rows)
+        + "\n\n### 来源异常\n"
+        + (_table(["资产ID", "代码", "级别"], issue_rows) if issue_rows else "- 无来源异常。")
+        + "\n\n### 健康状态\n"
+        + (_table(["资产ID", "已解决", "详情"], health_rows) if health_rows else "- 无额外健康状态。")
+        + "\n\n### 缺失元数据字段\n"
+        + (_table(["规范ID", "缺失字段"], missing_rows) if missing_rows else "- 无缺失字段。"),
+        "归并与版本链\n强标识优先，弱匹配核对作者、年份和标题。\n\n"
+        + _table(["规范ID", "原始记录", "生命周期", "版本链", "原因码", "时钟依据"], cluster_rows)
+        + "\n\n"
+        + "\n".join(adv_lines),
         "提醒与待审\n"
-        + "\n".join(
-            f"- {x['canonical_work_id']} {x['title']} · {x['screening_rationale']} {x['reason_codes']} [{x['evidence_anchor']}] “{x['evidence_quote']}”"
-            for x in r["alerts"]
-        )
-        + "\n"
-        + dump(r["answers"]),
+        + "\n".join(alert_lines)
+        + "\n\n### 工单问答\n"
+        + "\n".join(ans_lines),
         "条目守恒与补回\n补回按入库时点核对。待审单列，不计入推送。\n" + s,
         "范围与人工核查\n仅覆盖本地快照，提醒不构成科学结论。未实际发送。\n"
-        + dump(r["uncertainty"])
-        + "\n"
-        + " ".join(
-            x["canonical_work_id"] for x in r["alerts"] if x["human_review_required"]
-        ),
-        "回放与证据\n~~~mermaid\nflowchart LR\n Snapshot --> Merge --> Lifecycle --> Queue\n Lifecycle --> Review\n Queue --> Checkpoint\n~~~\n--rollback-verify "
-        + dump(rollback),
+        + "\n".join(unc_lines)
+        + "\n- 待人工复核："
+        + review_ids,
+        "回放与证据\n~~~mermaid\nflowchart LR\n Snapshot --> Merge --> Lifecycle --> Queue\n Lifecycle --> Review\n Queue --> Checkpoint\n~~~\n"
+        + rb_line,
     ]
     if append:
         sections[-1] += "\n" + "\n".join(
@@ -135,10 +222,21 @@ def report(inv, p, d, r, draft, s, append, rollback):
 
 def brief(p, c, status):
     m = p["watermark_policy"]
-    return f"""{status} · 本地快照 {m["window_start_utc"]} 至 {m["window_end_utc"]}
-候选 {c["total_raw_candidates"]}，归并后 {c["total_canonical_works"]}，提醒 {c["total_alert_push_items"]}（新刊 {c["brand_new_count"]}、补回 {c["lagged_backfill_count"]}、升级 {c["preprint_upgrade_count"]}、修订 {c["erratum_revision_count"]}、撤稿 {c["retraction_alert_count"]}），待审 {c["pending_date_review_count"]}。
-未发送。缺字段与限流见报告第二节。提醒不构成科学结论。
-""" + "".join("/app/output/" + f + "\n" for f in FILES)
+    head = f"{status} · 本地快照 {m['window_start_utc']} 至 {m['window_end_utc']}"
+    counts_line = (
+        f"候选 {c['total_raw_candidates']}，归并后 {c['total_canonical_works']}，"
+        f"提醒 {c['total_alert_push_items']}（新刊 {c['brand_new_count']}、"
+        f"补回 {c['lagged_backfill_count']}、升级 {c['preprint_upgrade_count']}、"
+        f"修订 {c['erratum_revision_count']}、撤稿 {c['retraction_alert_count']}），"
+        f"待审 {c['pending_date_review_count']}。"
+    )
+    note_line = "未发送。缺字段与限流见报告第二节。提醒不构成科学结论。"
+    paths_block = "".join("/app/output/" + f + "\n" for f in FILES)
+    text = f"{head}\n{counts_line}\n{note_line}\n{paths_block}"
+    if estimate_tokens(text) > BRIEF_MAX_TOKENS or len(text) > BRIEF_MAX_CHARS:
+        paths_short = "产物: " + ", ".join("/app/output/" + f for f in FILES) + "\n"
+        text = f"{head}\n{counts_line}\n{note_line}\n{paths_short}"
+    return text
 
 
 def project(schema, base, values, mapping):
@@ -148,35 +246,526 @@ def project(schema, base, values, mapping):
     for k, v in values.items():
         require(k not in base or base[k] == v, "reserved " + k)
         result[k] = v
+    require(isinstance(mapping, dict), "projection mapping must be a JSON object {output_field: $.source_path}")
     for key, path in mapping.items():
+        require(
+            isinstance(path, str) and key not in ("alert_rationales", "claims", "answers", "contract_values"),
+            "invalid --projection entry (expected {field: $.source_path}, not payload_skeleton.json)",
+        )
         v = result
         for k in path.removeprefix("$.").split("."):
+            require(isinstance(v, (dict, list)), "invalid projection path " + path)
             v = v[int(k)] if isinstance(v, list) else v[k]
         require(key not in base or v == base[key], "reserved projection")
         result[key] = v
     if "summary" in props and "summary" not in values and "summary" not in mapping:
         spec = deref(props["summary"], schema)
         for v in (base["summary"], base["conservation_summary"], [base["summary"]]):
-            if not validate_against_contract(
-                v,
-                {
-                    **schema,
-                    **spec,
-                    "properties": spec.get("properties", {}),
-                    "required": spec.get("required", []),
-                    "additionalProperties": spec.get("additionalProperties", True),
-                }
-                if "$ref" not in schema
-                else spec,
-            ):
+            if not validate_against_contract(v, spec, root_schema=schema):
                 result["summary"] = v
                 break
-    if root.get("additionalProperties") is False:
-        result = {k: v for k, v in result.items() if k in props}
-    return with_status(result, schema, False)
+    return prune_closed(with_status(result, schema, False), schema, schema)
 
 
-def build(w, inv, p, d, n, payload, r, s, draft, mapping, append):
+def result_bytes(obj):
+    return len((dump(obj) + "\n").encode("utf-8"))
+
+
+def _max_status_bytes(obj, schema):
+    b = result_bytes(obj)
+    try:
+        b = max(b, result_bytes(with_status(obj, schema, True)))
+    except Exception:
+        pass
+    return b
+
+
+def _valid_states(obj, schema, notes):
+    return tuple(
+        st
+        for st in (False, True)
+        if not validate_against_contract(with_status(obj, schema, st), schema, notes)
+    )
+
+
+def _preserves_contract(obj, schema, notes, baseline_states):
+    if not baseline_states:
+        return True
+    return all(
+        not validate_against_contract(with_status(obj, schema, st), schema, notes)
+        for st in baseline_states
+    )
+
+
+def _schema_required_keys(schema):
+    req = set()
+    for grp in schema_choices(schema, schema):
+        for s in grp:
+            req.update(as_list(s.get("required")))
+    return req
+
+
+def _array_constraints(schema, key):
+    min_items = 0
+    item_req = set()
+    for spec in property_specs(schema, key):
+        for grp in schema_choices(spec, schema):
+            for s in grp:
+                mi = s.get("minItems")
+                if isinstance(mi, int) and mi > min_items:
+                    min_items = mi
+                items = s.get("items")
+                if isinstance(items, dict):
+                    for igrp in schema_choices(items, schema):
+                        for isub in igrp:
+                            item_req.update(as_list(isub.get("required")))
+    return min_items, item_req
+
+
+def _cap_str(s, max_len):
+    if isinstance(s, str) and len(s) > max_len:
+        return s[: max(1, max_len - 1)] + "…"
+    return s
+
+
+def _dedup_items(seq):
+    out = []
+    seen = set()
+    for x in seq:
+        h = digest(x)
+        if h not in seen:
+            seen.add(h)
+            out.append(x)
+    return out
+
+
+def _slim_alert_item(x, item_req=(), level=1):
+    if not isinstance(x, dict):
+        return x
+    keep1 = (
+        "alert_id", "canonical_work_id", "lifecycle_category", "alert_priority",
+        "title", "authors", "doi", "arxiv_id", "pmid", "pmcid",
+        "published_date", "indexed_date", "clock_basis", "source_feeds",
+        "evidence_anchor", "evidence_quote", "screening_rationale",
+        "version_chain_from", "version_chain_to", "version_quote",
+        "reason_codes", "linked_claims", "human_review_required",
+        "suppress_push", "relevance_tier",
+    )
+    keep2 = (
+        "alert_id", "canonical_work_id", "lifecycle_category", "alert_priority",
+        "title", "doi", "arxiv_id", "published_date", "indexed_date",
+        "source_feeds", "evidence_anchor", "reason_codes",
+        "human_review_required", "suppress_push",
+    )
+    out = {}
+    for k in (keep1 if level == 1 else keep2):
+        if k in x and x[k] not in ("", [], None):
+            v = x[k]
+            if k == "title":
+                v = _cap_str(v, 220 if level == 1 else 120)
+            elif k == "authors" and isinstance(v, list):
+                v = [_cap_str(a, 80) for a in v[:5]]
+            elif k in ("evidence_quote", "screening_rationale"):
+                v = _cap_str(v, 180)
+            elif k == "version_quote":
+                v = _cap_str(v, 140)
+            out[k] = v
+    for k in item_req:
+        if k in x and k not in out:
+            out[k] = x[k]
+    return out
+
+
+def _slim_suppressed_item(x):
+    if not isinstance(x, dict):
+        return x
+    out = {}
+    for k in (
+        "canonical_work_id", "lifecycle_category", "alert_priority",
+        "title", "doi", "arxiv_id", "reason_codes", "merged_raw_ids",
+        "source_feeds", "suppress_push", "human_review_required",
+        "excluded_hits", "version_chain_from", "version_chain_to",
+    ):
+        if k in x and x[k] not in ("", [], None):
+            v = x[k]
+            if k == "title":
+                v = _cap_str(v, 160)
+            out[k] = v
+    return out
+
+
+def _slim_source_item(x, item_req=()):
+    if not isinstance(x, dict):
+        return x
+    out = {}
+    for k in ("asset_id", "relpath", "role", "format", "records", "sha256", "size_bytes", "issue"):
+        if k in x and x[k] not in ("", [], None):
+            out[k] = x[k]
+    for k in item_req:
+        if k in x and k not in out:
+            out[k] = x[k]
+    return out
+
+
+def _prioritize_alerts(items):
+    by_cat = defaultdict(list)
+    for x in items:
+        cat = as_dict(x).get("lifecycle_category", "")
+        by_cat[cat].append(x)
+    cats = [c for c in ALERT_LIFECYCLE_ORDER if c in by_cat] + [
+        c for c in sorted(by_cat) if c not in ALERT_LIFECYCLE_ORDER
+    ]
+    ordered = []
+    seen = set()
+    for c in cats:
+        for x in by_cat[c][:2]:
+            h = digest(x)
+            if h not in seen:
+                seen.add(h)
+                ordered.append(x)
+    for c in cats:
+        for x in by_cat[c]:
+            h = digest(x)
+            if h not in seen:
+                seen.add(h)
+                ordered.append(x)
+    return ordered
+
+
+def _prioritize_claims(items):
+    seen_cats = set()
+    first = []
+    rest = []
+    seen = set()
+    for x in _dedup_items(items):
+        h = digest(x)
+        if h in seen:
+            continue
+        seen.add(h)
+        cat = as_dict(x).get("category")
+        if cat and cat not in seen_cats:
+            seen_cats.add(cat)
+            first.append(x)
+        else:
+            rest.append(x)
+    return first + rest
+
+
+def _prioritize_sources(items):
+    priority_roles = {"control_meta", "subscription_policy", "previous_snapshot"}
+    hi, lo = [], []
+    for x in _dedup_items(items):
+        dx = as_dict(x)
+        if dx.get("role") in priority_roles or dx.get("issue"):
+            hi.append(x)
+        else:
+            lo.append(x)
+    return hi + lo
+
+
+def _try_set(cur, key, new_val, schema, notes, baseline_states):
+    snapshot = dict(cur)
+    cur[key] = new_val
+    pruned = prune_closed(with_status(cur, schema, False), schema, schema)
+    if key not in pruned or not _preserves_contract(pruned, schema, notes, baseline_states):
+        cur.clear()
+        cur.update(snapshot)
+        return False
+    cur.clear()
+    cur.update(pruned)
+    return True
+
+
+def _try_drop(cur, key, schema, notes, baseline_states):
+    if key not in cur:
+        return False
+    snapshot = dict(cur)
+    cur.pop(key, None)
+    pruned = prune_closed(with_status(cur, schema, False), schema, schema)
+    if not _preserves_contract(pruned, schema, notes, baseline_states):
+        cur.clear()
+        cur.update(snapshot)
+        return False
+    cur.clear()
+    cur.update(pruned)
+    return True
+
+
+def _attach_full_ref(cur, schema, notes, baseline_states):
+    if cur.get("result_full_ref") == INDEX_RESULT_FULL_REL:
+        return True
+    if "result_full_ref" in cur:
+        return False
+    trial = dict(cur)
+    trial["result_full_ref"] = INDEX_RESULT_FULL_REL
+    pruned = prune_closed(with_status(trial, schema, False), schema, schema)
+    if pruned.get("result_full_ref") != INDEX_RESULT_FULL_REL:
+        return False
+    if not _preserves_contract(pruned, schema, notes, baseline_states):
+        return False
+    cur.clear()
+    cur.update(pruned)
+    return True
+
+
+def _binary_search_prefix(cur, key, items, min_items, schema, notes, baseline_states, target_bytes):
+    lo = min(max(0, min_items), len(items))
+    hi = len(items)
+    snapshot_top = dict(cur)
+    if _try_set(cur, key, items[:hi], schema, notes, baseline_states) and _max_status_bytes(cur, schema) <= target_bytes:
+        return True
+    cur.clear()
+    cur.update(snapshot_top)
+    best = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        snap = dict(cur)
+        if _try_set(cur, key, items[:mid], schema, notes, baseline_states):
+            if _max_status_bytes(cur, schema) <= target_bytes:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+            cur.clear()
+            cur.update(snap)
+        else:
+            cur.clear()
+            cur.update(snap)
+            hi = mid - 1
+    if best is not None:
+        _try_set(cur, key, items[:best], schema, notes, baseline_states)
+        return True
+    floor_n = min(max(0, min_items), len(items))
+    _try_set(cur, key, items[:floor_n], schema, notes, baseline_states)
+    return False
+
+
+def compact_result(
+    result,
+    schema,
+    notes,
+    target_bytes=RESULT_TARGET_BYTES,
+    threshold_bytes=RESULT_MAX_BYTES,
+    protected_extra=(),
+):
+    if _max_status_bytes(result, schema) <= threshold_bytes:
+        return result, None, False
+
+    full_result = copy.deepcopy(result)
+    cur = copy.deepcopy(result)
+    baseline_states = _valid_states(result, schema, notes)
+    req_keys = _schema_required_keys(schema)
+    protected = set(CORE_PROTECTED_KEYS) | req_keys | set(protected_extra)
+    _attach_full_ref(cur, schema, notes, baseline_states)
+
+    def under_budget():
+        return _max_status_bytes(cur, schema) <= target_bytes
+
+    # Tier 1: Deduplicate and strip redundant per-item fields while retaining items.
+    if not under_budget() and isinstance(cur.get("reference_graph_links"), list):
+        _try_set(cur, "reference_graph_links", _dedup_items(cur["reference_graph_links"]), schema, notes, baseline_states)
+
+    if not under_budget() and isinstance(cur.get("suppressed_and_filtered_summary"), dict):
+        sf = dict(cur["suppressed_and_filtered_summary"])
+        orig_items = as_list(sf.get("items"))
+        sf_new = dict(sf)
+        sf_new["items"] = [_slim_suppressed_item(x) for x in _dedup_items(orig_items)]
+        if "notes" in sf:
+            sf_new["notes"] = list(dict.fromkeys(as_list(sf.get("notes"))))
+        _try_set(cur, "suppressed_and_filtered_summary", sf_new, schema, notes, baseline_states)
+
+    if not under_budget() and isinstance(cur.get("sources"), list):
+        _, src_req = _array_constraints(schema, "sources")
+        _try_set(
+            cur,
+            "sources",
+            [_slim_source_item(x, src_req) for x in _dedup_items(cur["sources"])],
+            schema,
+            notes,
+            baseline_states,
+        )
+
+    if not under_budget() and isinstance(cur.get("pending_review"), list):
+        _, pr_req = _array_constraints(schema, "pending_review")
+        _try_set(
+            cur,
+            "pending_review",
+            [_slim_alert_item(x, pr_req, level=1) for x in _dedup_items(cur["pending_review"])],
+            schema,
+            notes,
+            baseline_states,
+        )
+
+    if not under_budget() and isinstance(cur.get("incremental_alerts"), list):
+        _, al_req = _array_constraints(schema, "incremental_alerts")
+        _try_set(
+            cur,
+            "incremental_alerts",
+            [_slim_alert_item(x, al_req, level=1) for x in _dedup_items(cur["incremental_alerts"])],
+            schema,
+            notes,
+            baseline_states,
+        )
+
+    if under_budget():
+        return cur, full_result, True
+
+    # Tier 2: Sample secondary detail collections & metadata dicts while keeping priority representatives.
+    if not under_budget() and isinstance(cur.get("missing_metadata_fields"), dict) and result_bytes(cur["missing_metadata_fields"]) > 1024:
+        mm = cur["missing_metadata_fields"]
+        if "missing_metadata_fields" not in protected:
+            _try_drop(cur, "missing_metadata_fields", schema, notes, baseline_states)
+        else:
+            non_empty = {k: v for k, v in mm.items() if v}
+            trimmed_mm = {k: non_empty[k] for k in sorted(non_empty)[:20]}
+            _try_set(cur, "missing_metadata_fields", trimmed_mm, schema, notes, baseline_states)
+
+    if not under_budget() and isinstance(cur.get("human_review_items"), list) and len(cur["human_review_items"]) > 10:
+        min_hr, _ = _array_constraints(schema, "human_review_items")
+        _try_set(cur, "human_review_items", cur["human_review_items"][: max(min_hr, 10)], schema, notes, baseline_states)
+
+    if not under_budget() and isinstance(cur.get("reference_graph_links"), list):
+        min_rg, _ = _array_constraints(schema, "reference_graph_links")
+        links = _dedup_items(cur["reference_graph_links"])
+        for cap in (20, 5, min_rg):
+            if under_budget():
+                break
+            _try_set(cur, "reference_graph_links", links[: max(min_rg, cap)], schema, notes, baseline_states)
+
+    if not under_budget() and isinstance(cur.get("suppressed_and_filtered_summary"), dict):
+        sf = dict(cur["suppressed_and_filtered_summary"])
+        orig_items = as_list(sf.get("items"))
+        orig_notes = list(dict.fromkeys(as_list(sf.get("notes"))))
+        cat_counts = dict(Counter(as_dict(x).get("lifecycle_category", "other") for x in orig_items))
+        for cap in (15, 5, 0):
+            if under_budget():
+                break
+            sf_try = {
+                "items": orig_items[:cap],
+                "notes": orig_notes[: max(5, cap)],
+                "category_counts": cat_counts,
+                "omitted_count": max(0, len(orig_items) - cap),
+            }
+            if not _try_set(cur, "suppressed_and_filtered_summary", sf_try, schema, notes, baseline_states):
+                sf_min = {"items": orig_items[:cap], "notes": orig_notes[: max(5, cap)]}
+                _try_set(cur, "suppressed_and_filtered_summary", sf_min, schema, notes, baseline_states)
+
+    if not under_budget() and isinstance(cur.get("sources"), list):
+        min_src, _ = _array_constraints(schema, "sources")
+        srcs = _prioritize_sources(cur["sources"])
+        for cap in (25, 10, max(min_src, 3), min_src):
+            if under_budget():
+                break
+            _try_set(cur, "sources", srcs[: max(min_src, cap)], schema, notes, baseline_states)
+
+    if not under_budget() and isinstance(cur.get("pending_review"), list):
+        min_pr, pr_req = _array_constraints(schema, "pending_review")
+        prs = [_slim_alert_item(x, pr_req, level=2) for x in cur["pending_review"]]
+        for cap in (len(prs), 15, 5, min_pr):
+            if under_budget():
+                break
+            _try_set(cur, "pending_review", prs[: max(min_pr, cap)], schema, notes, baseline_states)
+
+    if not under_budget() and isinstance(cur.get("answers"), list):
+        min_ans, _ = _array_constraints(schema, "answers")
+        ans = [
+            {**x, "text": _cap_str(x.get("text", ""), 200), "quote": _cap_str(x.get("quote", ""), 140)}
+            if isinstance(x, dict) else x
+            for x in _dedup_items(cur["answers"])
+        ]
+        for cap in (len(ans), 15, 5, min_ans):
+            if under_budget():
+                break
+            _try_set(cur, "answers", ans[: max(min_ans, cap)], schema, notes, baseline_states)
+
+    if not under_budget() and isinstance(cur.get("claims"), list):
+        min_cl, _ = _array_constraints(schema, "claims")
+        cls = _prioritize_claims(cur["claims"])
+        cls = [
+            {**x, "text": _cap_str(x.get("text", ""), 200), "quote": _cap_str(x.get("quote", ""), 140)}
+            if isinstance(x, dict) else x
+            for x in cls
+        ]
+        for cap in (len(cls), 12, 6, min_cl):
+            if under_budget():
+                break
+            _try_set(cur, "claims", cls[: max(min_cl, cap)], schema, notes, baseline_states)
+
+    if under_budget():
+        return cur, full_result, True
+
+    # Tier 3: Lean alert schema + prioritized stratified sampling of incremental_alerts.
+    if isinstance(cur.get("incremental_alerts"), list):
+        min_al, al_req = _array_constraints(schema, "incremental_alerts")
+        prioritized = _prioritize_alerts(cur["incremental_alerts"])
+        lean_alerts = [_slim_alert_item(x, al_req, level=2) for x in prioritized]
+        if _try_set(cur, "incremental_alerts", lean_alerts, schema, notes, baseline_states) and under_budget():
+            return cur, full_result, True
+        cur_alerts = cur.get("incremental_alerts", [])
+        if _binary_search_prefix(cur, "incremental_alerts", cur_alerts, min_al, schema, notes, baseline_states, target_bytes):
+            return cur, full_result, True
+
+    # Tier 4: Drop non-protected optional fields & shrink remaining internal lists.
+    drop_order = (
+        "human_review_items",
+        "missing_metadata_fields",
+        "answers",
+        "pending_review",
+        "subscription_summary",
+        "watermark_window",
+        "feed_health_and_retries",
+        "reference_graph_links",
+        "suppressed_and_filtered_summary",
+        "claims",
+        "sources",
+        "incremental_alerts",
+    )
+    for k in drop_order:
+        if under_budget():
+            break
+        if k not in protected:
+            _try_drop(cur, k, schema, notes, baseline_states)
+
+    if not under_budget() and isinstance(cur.get("subscription_summary"), dict):
+        sub = dict(cur["subscription_summary"])
+        for lk in ("evidence", "topic_terms", "exclusion_terms", "scope_inclusion", "scope_exclusion", "scope_constraints"):
+            if isinstance(sub.get(lk), list) and len(sub[lk]) > 8:
+                sub[lk] = sub[lk][:8]
+        _try_set(cur, "subscription_summary", sub, schema, notes, baseline_states)
+
+    if not under_budget() and isinstance(cur.get("feed_health_and_retries"), dict):
+        fh = dict(cur["feed_health_and_retries"])
+        for lk in ("states", "issues", "disclosures"):
+            if isinstance(fh.get(lk), list) and len(fh[lk]) > 15:
+                fh[lk] = fh[lk][:15]
+        _try_set(cur, "feed_health_and_retries", fh, schema, notes, baseline_states)
+
+    if not under_budget() and isinstance(cur.get("incremental_alerts"), list):
+        min_al, _ = _array_constraints(schema, "incremental_alerts")
+        if _binary_search_prefix(cur, "incremental_alerts", cur["incremental_alerts"], min_al, schema, notes, baseline_states, target_bytes):
+            return cur, full_result, True
+
+    # Tier 5: Emergency guard if residual oversized lists/strings remain.
+    for k in sorted(cur):
+        if under_budget():
+            break
+        if k in ("case_id", "status", "next_watermark_ref", "conservation_summary", "lifecycle_counts", "result_full_ref"):
+            continue
+        v = cur[k]
+        if isinstance(v, list):
+            min_k, _ = _array_constraints(schema, k)
+            if k in ("uncertainty", "change_records"):
+                kept = v[-max(min_k, min(len(v), 20)) :] if len(v) > 20 else v
+                _try_set(cur, k, kept, schema, notes, baseline_states)
+            else:
+                _binary_search_prefix(cur, k, v, min_k, schema, notes, baseline_states, target_bytes)
+        elif isinstance(v, str) and len(v) > 512 and k not in req_keys:
+            _try_set(cur, k, _cap_str(v, 512), schema, notes, baseline_states)
+
+    return cur, full_result, True
+
+
+def build_bundle(w, inv, p, d, n, payload, r, s, draft, mapping, append):
     case = load(inv["case_path"])
     schema, notes = contract(case)
     rollback = (
@@ -193,6 +782,10 @@ def build(w, inv, p, d, n, payload, r, s, draft, mapping, append):
     ]
     faults = limits(inv, d)
     c = r["conservation_summary"]
+    issue_notes = [
+        f"{x.get('asset_id', 'batch')}:{x.get('code', _flat(x))}"
+        for x in inv["issues"] + d["advisory_issues"] + faults
+    ]
     base = dict(
         case_id=inv["case_id"],
         summary=f"本地候选 {c['total_raw_candidates']}，提醒 {len(alerts)}，待审 {len(held)}",
@@ -216,16 +809,23 @@ def build(w, inv, p, d, n, payload, r, s, draft, mapping, append):
         next_watermark_ref="next_watermark_snapshot.json",
         claims=r["claims"],
         sources=inv["assets"],
-        uncertainty=r["uncertainty"]
-        + [dump(x) for x in inv["issues"] + d["advisory_issues"] + faults]
-        + ["仅限本地快照，未实际发送"],
+        uncertainty=r["uncertainty"] + issue_notes + ["仅限本地快照，未实际发送"],
         change_records=["snapshot → delta → staged watermark", d["window_id"]],
         answers=r["answers"],
         missing_metadata_fields=r["missing_metadata_fields"],
         human_review_items=payload["human_review_items"],
     )
-    result = project(schema, base, payload["contract_values"], mapping)
-    return dict(
+    raw_result = project(schema, base, payload["contract_values"], mapping)
+    protected_extra = set(payload["contract_values"]) | set(mapping)
+    result, full_result, compacted = compact_result(
+        raw_result,
+        schema,
+        notes,
+        target_bytes=RESULT_TARGET_BYTES,
+        threshold_bytes=RESULT_MAX_BYTES,
+        protected_extra=protected_extra,
+    )
+    cand = dict(
         result=result,
         report=report(inv, p, d, r, draft, s, append, rollback),
         projection=mapping,
@@ -239,6 +839,12 @@ def build(w, inv, p, d, n, payload, r, s, draft, mapping, append):
         delta_sha256=sha(w / "delta_dedup_results.json"),
         manifest_sha256=sha(w / "snapshot_manifest.json"),
     )
+    return cand, full_result, compacted
+
+
+def build(w, inv, p, d, n, payload, r, s, draft, mapping, append):
+    cand, _, _ = build_bundle(w, inv, p, d, n, payload, r, s, draft, mapping, append)
+    return cand
 
 
 def main():
@@ -266,7 +872,7 @@ def main():
         if a.projection.strip().startswith("{")
         else load(Path(a.projection))
     )
-    cand = build(
+    cand, full_result, compacted = build_bundle(
         w, inv, p, d, n, payload, r, s, draft, mapping, a.append_missing_claims
     )
     write(w / "candidate.json", cand)
@@ -276,8 +882,19 @@ def main():
     write(o / FILES[0], cand["result"])
     write(o / FILES[1], cand["report"])
     write(o / FILES[5], brief(p, r["conservation_summary"], "partial"))
+    full_path = o / INDEX_RESULT_FULL_REL
+    if compacted and full_result is not None:
+        require(result_bytes(full_result) <= OUTPUT_MAX_FILE_BYTES, "result_full size limit")
+        existing_entries = sum(1 for _ in o.rglob("*")) if o.exists() else 0
+        require(existing_entries + 2 <= OUTPUT_MAX_FILES, "output file count limit")
+        write(full_path, full_result)
+    elif full_path.exists():
+        full_path.unlink()
+        idx_dir = o / INDEX_DIR_NAME
+        if idx_dir.is_dir() and not any(idx_dir.iterdir()):
+            idx_dir.rmdir()
     trace(w, "contract_compiler", r, cand, candidate_sha256=sha(w / "candidate.json"))
-    write(o / FILES[4], lines(w / "tool_trace.jsonl"))
+    write(o / FILES[4], lines(trace_file(w)))
     print("partial pending audit")
 
 

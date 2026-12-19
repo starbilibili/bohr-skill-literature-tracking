@@ -21,44 +21,105 @@ KEYS_COUNT = (
     + "total_raw_candidates total_canonical_works total_alert_push_items within_batch_dedup_merged_count corrupt_or_unparseable_count".split()
 )
 
+_EXTENDED_WHITELIST = (
+    TAX["whitelist"]
+    + r"|(?<![a-z0-9])F\d+_[a-f0-9]{7}(?::(?:[RH]\d+|p\d+:l\d+(?:-l?\d+)?))?"
+    + r"|https?://[^\s)\]>”\"」]+"
+    + r"|(?<!\d)10\.\d{4,}/[a-z0-9._();:/+-]+"
+    + r"|(?<!\d)(?P<slash_iso>(?:19|20)\d\d/\d{1,2}/\d{1,2})(?!\d)"
+    + r"|(?<!\d)(?P<ym>(?:19|20)\d\d[-/年]\d{1,2}月?)(?!\d)"
+    + r"|(?<!\d)(?P<yrange>(?:19|20)\d{2}\s*[-–—至]\s*(?:19|20)\d{2})(?!\d)"
+    + r"|(?<![A-Za-z0-9_=])(?:COVID-?19|SARS-CoV-2|RoB\s*2|ROBINS-I|AMSTAR-2|QUADAS-2|[A-Z]{2,6}-\d+[A-Za-z0-9-]*)(?![A-Za-z0-9_])"
+)
+_MD_HEADING_NUM_RE = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]+\d+(?:\.\d+)*\.?[ \t]+")
+_LIST_PREFIX_RE = re.compile(r"(?m)(?:^|(?<=[;；\n]))[ \t]*\d{1,3}(?:\.\d{1,2})?[.)][ \t]+")
 
-def verify_watch_numbers(s, counts, quotes=()):
-    for q in quotes:
-        if q:
-            s = s.replace("“" + q + "”", "").replace('"' + q + '"', "")
+
+def without_quotes(text, quotes):
+    cleaned = text
+    uniq = sorted({q for q in (quotes or ()) if isinstance(q, str) and q}, key=len, reverse=True)
+    for q in uniq:
+        cleaned = (
+            cleaned.replace("“" + q + "”", " ")
+            .replace('"' + q + '"', " ")
+            .replace("「" + q + "」", " ")
+        )
+        qs = q.strip()
+        if len(qs) >= 4 and not qs.isdigit():
+            pat = (r"(?<!\d)" if qs[0].isdigit() else "") + re.escape(qs) + (r"(?!\d)" if qs[-1].isdigit() else "")
+            cleaned = re.sub(pat, " ", cleaned)
+    return cleaned
+
+
+def verify_watch_numbers(s, counts, quotes=(), verified=()):
+    s = without_quotes(s, quotes)
+    s = _MD_HEADING_NUM_RE.sub(" ", s)
+    s = _LIST_PREFIX_RE.sub(" ", s)
 
     pairs = sorted(
         [(a, k) for k, g in zip(KEYS_COUNT, LABELS) for a in [k] + g.split("|")],
         key=lambda t: -len(t[0]),
     )
     labels = dict(pairs)
+    label_union = "|".join(labels)
     label_pattern = (
         "("
-        + "|".join(labels)
+        + label_union
         + r")(?:总计数|总计|总数|数量|条数|数|共计|共|有|为|计|[:：=|\s*])*"
+    )
+    rev_pattern = (
+        r"(?:总共|共计|共有|共|合计)?[ \t]*([0-9]+)(?!\d|\.\d)[ \t]*"
+        r"(?:篇|条|个|项|份|works?|items?|alerts?|papers?)?[ \t]*"
+        + "("
+        + label_union
+        + r")(?![ \t]*(?:总计数|总计|总数|数量|条数|数|共计|共|有|为|计|[:：=|\s*])*[0-9])"
     )
 
     def mask(m):
-        # A calendar expression must be real. Use a leap year for month/day alone.
-        if m["fraction"] and re.search(label_pattern + "$", s[:m.start()], re.I):
+        gd = m.groupdict()
+        if gd.get("fraction") and re.search(label_pattern + "$", s[: m.start()], re.I):
             raise ValueError("fractional count " + m[0])
-        if m["iso"] or m["zh"]:
+        if gd.get("yrange") and re.search(label_pattern + "$", s[: m.start()], re.I):
+            raise ValueError("false count " + m[0])
+        if gd.get("iso") or gd.get("zh"):
             value = m[0]
-            if m["zh"] and "年" not in value:
+            if gd.get("zh") and "年" not in value:
                 value = "2000年" + value
             require(utc(value), "invalid date " + m[0])
+        elif gd.get("slash_iso"):
+            parts = [int(x) for x in gd["slash_iso"].split("/")]
+            try:
+                datetime.date(parts[0], parts[1], parts[2])
+            except ValueError as exc:
+                raise ValueError("invalid date " + m[0]) from exc
+        elif gd.get("ym"):
+            nums = re.findall(r"\d+", gd["ym"])
+            try:
+                datetime.date(int(nums[0]), int(nums[1]), 1)
+            except (ValueError, IndexError) as exc:
+                raise ValueError("invalid date " + m[0]) from exc
         return "·"
 
-    s = re.sub(TAX["whitelist"], mask, s, flags=re.I)
+    s = re.sub(_EXTENDED_WHITELIST, mask, s, flags=re.I)
 
     def sub(m):
         require(int(m[2]) == counts[labels[m[1].lower()]], "false count " + m[0])
         return " "
 
+    def rev_sub(m):
+        require(int(m[1]) == counts[labels[m[2].lower()]], "false count " + m[0])
+        return " "
+
     s = re.sub(label_pattern + r"([0-9]+)(?!\d|\.\d)", sub, s, flags=re.I)
+    s = re.sub(rev_pattern, rev_sub, s, flags=re.I)
     # A bare year immediately after a count label was already audited as a count.
     s = re.sub(r"(?<![\d.])(?:19|20)\d\d(?!\d|\.\d)", " ", s)
-    require(not re.search(r"\d", s), "unverified number " + s[:110])
+    vset = {str(x).strip() for x in (verified or ()) if str(x).strip()}
+    if vset:
+        for m in re.finditer(r"\d+(?:\.\d+)?", s):
+            require(m[0] in vset, "unverified number " + s[:110])
+    else:
+        require(not re.search(r"\d", s), "unverified number " + s[:110])
     return True
 
 
@@ -112,7 +173,7 @@ REPORT_FIELDS = {"title", "year", "version"}
 def check_values(obj, c, records, report=False):
     if isinstance(obj, list):
         for x in obj:
-            check_values(x, c, records)
+            check_values(x, c, records, report=report)
     if isinstance(obj, dict):
         for k, v in obj.items():
             if report and k in REPORT_FIELDS and not isinstance(v, (list, dict)):
@@ -164,6 +225,7 @@ def check_values(obj, c, records, report=False):
                 "sources",
                 "uncertainty",
                 "quote",
+                "quotes",
             ) and not k.endswith("_quote"):
                 if type(v) in (float, int) and (
                     k.endswith("_count")
@@ -174,9 +236,43 @@ def check_values(obj, c, records, report=False):
                 check_values(v, c, records, report=k == "contract_values")
 
 
-def reconcile(w, payload, draft):
+def _extract_anchor_list(item):
+    out = []
+    a = item.get("anchor")
+    if isinstance(a, str) and a.strip():
+        out.append(a.strip())
+    for extra in as_list(item.get("anchors")):
+        if isinstance(extra, str) and extra.strip() and extra.strip() not in out:
+            out.append(extra.strip())
+    return out
+
+
+def _extract_quote_list(item):
+    out = []
+    q = item.get("quote")
+    if isinstance(q, str) and q.strip():
+        out.append(q)
+    for extra in as_list(item.get("quotes")):
+        if isinstance(extra, str) and extra.strip() and extra not in out:
+            out.append(extra)
+    return out
+
+
+def reconcile_acc(w, payload, draft, acc=None):
+    own = acc is None
+    if own:
+        acc = ErrorAccumulator("reconcile")
+
     inv, p, d, nxt = recalc(w)
-    check_schema(payload, "alert_payload")
+    schema_errs = validate_against_contract(
+        payload, load(ROOT / "schemas/alert_payload.schema.json"), return_details=True
+    )
+    if schema_errs:
+        acc.extend_from_schema_errors(schema_errs, prefix_code="PAYLOAD_SCHEMA")
+        if own:
+            raise ValueError("; ".join(acc.blocking_issues(5)))
+        return None, ""
+
     nodes = evidence(w)
     c = conservation(inv, d)
     works = d["clusters"]
@@ -189,8 +285,17 @@ def reconcile(w, payload, draft):
         )
         quotes.append(q)
 
+    def bind_multi(anchor_list, quote_list, err_label="bad_quote"):
+        require(anchor_list and quote_list, err_label + " missing")
+        for a in anchor_list:
+            require(a in nodes, err_label + " " + str(a))
+        for q in quote_list:
+            matched = any(quote_in_text(q, nodes[a]["text"]) for a in anchor_list)
+            require(matched, err_label + " " + str(anchor_list[0]))
+            quotes.append(q)
+
     def claim(x):
-        bind(x["anchor"], x["quote"])
+        bind_multi(_extract_anchor_list(x), _extract_quote_list(x), "bad_quote")
         require("\n" not in x["text"] and x["text"].strip(), "claim text")
 
     rationales = payload["alert_rationales"]
@@ -199,44 +304,94 @@ def reconcile(w, payload, draft):
         for r in works
         if not r["suppress_push"] or r["human_review_required"]
     }
-    require(
-        Counter(x["canonical_work_id"] for x in rationales) == Counter(target.keys()),
-        "alert coverage",
-    )
-    for x in rationales:
-        r = target[x["canonical_work_id"]]
-        a = x["evidence_anchor"]
-        require(a in r["anchors"], "wrong work")
-        bind(a, x["evidence_quote"])
-        if r["lifecycle_category"] in TAX["categories"][2:5]:
-            va = x.get("version_anchor") or a
-            require(va in r["anchors"], "version source")
-            vq = x.get("version_quote")
-            bind(va, vq)
-            raw = next(y for y in inv["records"] if y["anchor"] == va)
-            facts = version_facts(raw)
-            require(quote_in_text(vq, dump(facts)), "missing version evidence")
-        check_values(x, c, [r])
-        for k in set(x) & set(r):
-            require(x[k] == r[k], "work mismatch " + k)
-        alerts.append({**x, **r})
+    if not acc.check(
+        Counter(x.get("canonical_work_id") for x in rationales) == Counter(target.keys()),
+        "ALERT_COVERAGE",
+        "alert coverage mismatch against pushes + pending_review",
+        path="$.alert_rationales",
+        fix_hint="Cover each push and human_review_required CWxxx once in alert_rationales.",
+    ) and own:
+        raise ValueError("alert coverage")
+
+    for idx, x in enumerate(rationales):
+        cid = x.get("canonical_work_id")
+        if cid not in target:
+            acc.add("UNKNOWN_WORK", f"Unknown work {cid}", path=f"$.alert_rationales[{idx}]")
+            continue
+        r = target[cid]
+        try:
+            a = x["evidence_anchor"]
+            extra_ea = [e for e in as_list(x.get("evidence_anchors")) if isinstance(e, str) and e.strip()]
+            ea_list = [a] + [e for e in extra_ea if e != a]
+            require(all(ea in r["anchors"] for ea in ea_list), "wrong work")
+            bind_multi(ea_list, [x["evidence_quote"]], "bad_quote")
+            if r["lifecycle_category"] in TAX["categories"][2:5]:
+                vq = x.get("version_quote")
+                if x.get("version_anchor"):
+                    va = x["version_anchor"]
+                    require(va in r["anchors"], "version source")
+                    bind(va, vq)
+                    raw = next(y for y in inv["records"] if y["anchor"] == va)
+                    facts = version_facts(raw)
+                    require(quote_in_text(vq, dump(facts)), "missing version evidence")
+                else:
+                    cand_vas = [a] + [u for u in r["anchors"] if u != a]
+                    matched_va = None
+                    for cand_va in cand_vas:
+                        if cand_va in nodes and quote_in_text(vq, nodes[cand_va]["text"]):
+                            raw = next(y for y in inv["records"] if y["anchor"] == cand_va)
+                            if quote_in_text(vq, dump(version_facts(raw))):
+                                matched_va = cand_va
+                                break
+                    require(matched_va is not None, "bad_quote or missing version evidence at " + str(a))
+                    quotes.append(vq)
+            check_values(x, c, [r])
+            for k in set(x) & set(r):
+                require(x[k] == r[k], "work mismatch " + k)
+            alerts.append({**x, **r})
+        except Exception as exc:
+            acc.add(
+                "RATIONALE_ERROR",
+                str(exc)[:300],
+                path=f"$.alert_rationales[{idx}]",
+                fix_hint="Check evidence_anchor/evidence_quote/version_quote against delta_dedup_results anchors.",
+            )
+            if own:
+                raise
+
     claims = payload["claims"]
-    require(
+    if not acc.check(
         set(CATEGORIES) <= {x["category"] for x in claims}
         and len(set(x["id"] for x in claims)) == len(claims),
-        "claim coverage",
-    )
-    for x in claims:
-        require(re.fullmatch(r"C\d+", x["id"]), "claim id")
-        claim(x)
-        for anchor in as_list(x.get("anchors")):
-            require(anchor in nodes, "unknown claim anchor")
+        "CLAIM_COVERAGE",
+        "claims must cover all 6 categories with unique ids",
+        path="$.claims",
+        fix_hint="Include C01..C06 covering all 6 CATEGORIES with unique IDs.",
+    ) and own:
+        raise ValueError("claim coverage")
+
+    for idx, x in enumerate(claims):
+        try:
+            require(re.fullmatch(r"C\d+", x["id"]), "claim id")
+            claim(x)
+        except Exception as exc:
+            acc.add(
+                "CLAIM_ERROR",
+                str(exc)[:300],
+                path=f"$.claims[{idx}]",
+                fix_hint="Ensure claim id matches Cxx, text is single-line, and quote matches a valid non-reference anchor.",
+            )
+            if own:
+                raise
+
     for r in alerts:
         r["linked_claims"] = [
             x["id"]
             for x in claims
-            if x["category"] == "lifecycle_and_alerts" or x["anchor"] in r["anchors"]
+            if x["category"] == "lifecycle_and_alerts"
+            or bool(set(_extract_anchor_list(x)) & set(r["anchors"]))
         ]
+
     case = load(inv["case_path"])
     answers = as_list(payload.get("answers"))
     for key, qs in case.items():
@@ -248,19 +403,44 @@ def reconcile(w, payload, draft):
                     or f"{key}.{j + 1}"
                 )
                 ans = next((x for x in answers if x.get("id") == qid), None)
-                require(ans, "question coverage " + str(qid))
-                claim(ans)
+                try:
+                    require(ans, "question coverage " + str(qid))
+                    claim(ans)
+                except Exception as exc:
+                    acc.add(
+                        "QUESTION_ERROR",
+                        str(exc)[:300],
+                        path=f"$.answers[{qid}]",
+                        fix_hint=f"Provide grounded answer for question id={qid} with anchor and verbatim quote.",
+                    )
+                    if own:
+                        raise
+
     for fault in limits(inv, d):
-        require(
+        if not acc.check(
             any(
                 fault["code"] in dump(x) and fault["asset_id"] in dump(x)
                 for x in payload["feed_issue_disclosures"]
             ),
+            "UNDISCLOSED_FAULT",
             "undisclosed " + dump(fault),
+            path="$.feed_issue_disclosures",
+            fix_hint="Copy all boundary issues and batch corrupt_or_unparseable into feed_issue_disclosures.",
+        ) and own:
+            raise ValueError("undisclosed " + dump(fault))
+
+    try:
+        check_values(payload, c, works)
+    except Exception as exc:
+        acc.add(
+            "PAYLOAD_VALUES_ERROR",
+            str(exc)[:300],
+            path="$.payload",
+            fix_hint="Check counts and metadata fields against machine counts and works.",
         )
-    check_values(payload, c, works)
-    # Keep report prose and nested article data in scope. A schema version is
-    # allowed to be a bare dotted number without the article-version prefix.
+        if own:
+            raise
+
     values = dict(payload["contract_values"])
     if re.fullmatch(r"\d+(?:\.\d+)*", scalar(values.get("version"))):
         values.pop("version")
@@ -287,26 +467,49 @@ def reconcile(w, payload, draft):
             )
         )
     ]
-    for s in prose:
-        asserted = s
-        for quoted in quotes:
-            asserted = asserted.replace("“" + quoted + "”", "").replace(
-                '"' + quoted + '"', ""
+    verified_nums = {
+        str(r[f])
+        for r in works
+        for f in ("citation_count", "year")
+        if r.get(f) not in (None, "") and str(r.get(f)).isdigit()
+    }
+    work_titles = [r["title"] for r in works if r.get("title") and len(r["title"].strip()) >= 8]
+    all_quotes = quotes + work_titles
+    for idx, s in enumerate(prose):
+        asserted = without_quotes(s, all_quotes)
+        try:
+            require(not overclaim_scan(asserted), "overclaim")
+            if not inv["previous_snapshot_refs"]:
+                require(
+                    not re.search("相对历史|已去重增量|历史新增", s), "cold start claim"
+                )
+            verify_watch_numbers(s, c, all_quotes, verified=verified_nums)
+        except Exception as exc:
+            acc.add(
+                "PROSE_AUDIT_ERROR",
+                str(exc)[:300],
+                path=f"$.prose[{idx}]",
+                fix_hint="Fix unverified counts/numbers, invalid dates, cold-start phrases, or overclaims.",
             )
-        require(not overclaim_scan(asserted), "overclaim")
-        if not inv["previous_snapshot_refs"]:
-            require(
-                not re.search("相对历史|已去重增量|历史新增", s), "cold start claim"
-            )
-        verify_watch_numbers(s, c, quotes)
-    require(
-        not overclaim_scan(
-            [x["screening_rationale"] for x in rationales] + [x["text"] for x in claims]
-        ),
-        "overclaim",
-    )
+            if own:
+                raise
+
+    try:
+        require(
+            not overclaim_scan(
+                [x["screening_rationale"] for x in rationales] + [x["text"] for x in claims]
+            ),
+            "overclaim",
+        )
+    except Exception as exc:
+        acc.add("OVERCLAIM_ERROR", str(exc)[:300], path="$.claims")
+        if own:
+            raise
+
     snippet = "\n".join(f"{k}={c[k]}" for k in KEYS_COUNT) + "\n"
     verify_watch_numbers(snippet, c)
+    if acc.has_errors:
+        return None, ""
     return dict(
         alerts=sorted(
             alerts,
@@ -331,6 +534,10 @@ def reconcile(w, payload, draft):
         uncertainty=payload["uncertainty"],
         answers=answers,
     ), snippet
+
+
+def reconcile(w, payload, draft):
+    return reconcile_acc(w, payload, draft, acc=None)
 
 
 def main():

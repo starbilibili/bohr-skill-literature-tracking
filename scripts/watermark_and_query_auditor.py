@@ -290,6 +290,35 @@ def verify(w):
     return inv, p
 
 
+
+
+def audit_plan_acc(w, inv, p, acc):
+    """Validate plan via ErrorAccumulator without halting on the first defect."""
+    schema_errs = validate_against_contract(
+        p, load(ROOT / "schemas/watch_plan.schema.json"), return_details=True
+    )
+    if schema_errs:
+        acc.extend_from_schema_errors(schema_errs, prefix_code="PLAN_SCHEMA")
+    try:
+        lock = locked(w, inv, p)
+        return lock
+    except Exception as exc:
+        msg = str(exc)
+        fix = "Check $W/skeleton_hints.json, case.json constraints, policy dates, and control evidence anchors."
+        if "invalid policy evidence" in msg:
+            fix = "Ensure every evidence[].anchor is a non-reference control/policy chunk and quote is verbatim."
+        elif "unsupported scope" in msg:
+            fix = "Ensure boolean_query, topic_terms, and exclusion_terms appear verbatim in policy/task/case or have translation quotes."
+        elif "window" in msg or "time" in msg or "watermark" in msg:
+            fix = "Align window_start_utc/window_end_utc, lookback_days, and previous_snapshot_ref with case.json and policy dates."
+        elif "cold start" in msg or "unknown snapshot" in msg:
+            fix = "Set previous_snapshot_ref to asset_id in skeleton_hints.json or baseline_mode=cold_start_initial_snapshot."
+        elif "dedup" in msg or "retry" in msg:
+            fix = "Include all required dedup_policy.keys, retraction_bypass_dedup=true, and retry_policy.idempotent=true."
+        acc.add("PLAN_LOCK_ERROR", msg, path="$.watch_plan", fix_hint=fix)
+        return None
+
+
 def main():
     a = parser("plan").parse_args()
     w = a.work

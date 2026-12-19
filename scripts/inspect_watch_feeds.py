@@ -19,7 +19,7 @@ def main():
     a = ap.parse_args()
     w = a.work
     v = inventory(w)
-    docs = lines(w / "feed_chunks.jsonl")
+    docs = lines(chunks_file(w))
     if a.snapshot:
         rows = v["previous_snapshot"]
     elif a.ref_graph:

@@ -7,7 +7,44 @@ from collections import defaultdict, Counter
 from pathlib import Path
 from contextlib import contextmanager
 
+sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from harness_core.bounded_io import (
+    BRIEF_MAX_CHARS,
+    BRIEF_MAX_TOKENS,
+    HARD_MAX_CHARS,
+    HARD_MAX_TOKENS,
+    compile_final_reply_brief,
+    estimate_tokens,
+    md_bullets,
+    md_table,
+    paginate_items,
+    read_records,
+    truncate_text_bounded,
+    write_json_records,
+)
+from harness_core.bootstrap_skeleton import (
+    bootstrap_outputs,
+    emit_skeletons,
+    has_placeholder_guard,
+    overclaim_guard,
+    scaffold_draft,
+)
+from harness_core.common_schema import (
+    DEFAULT_FALLBACK_SCHEMA,
+    deref as hc_deref,
+    discover_output_contract as hc_discover_output_contract,
+    downgrade as hc_downgrade,
+    prune_closed,
+    schema_choices,
+    status_of as hc_status_of,
+    validate_against_contract as hc_validate_against_contract,
+    with_status as hc_with_status,
+)
+from harness_core.error_accumulator import AccumulatedValidationError, ErrorAccumulator
 
 
 def as_dict(v):
@@ -97,7 +134,19 @@ def load(p):
 
 
 def lines(p):
-    return [json.loads(l) for l in readable(p).read_text().splitlines() if l]
+    text, _ = decode(readable(p).read_bytes())
+    stripped = text.strip()
+    if not stripped:
+        return []
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, list):
+            return parsed
+        if isinstance(parsed, dict) and isinstance(parsed.get("records"), list):
+            return parsed["records"]
+        return [parsed]
+    except json.JSONDecodeError:
+        return [json.loads(l) for l in stripped.splitlines() if l.strip()]
 
 
 def chmod(p, m):
@@ -143,7 +192,7 @@ def write(p, v):
 
 
 def write_lines(p, rows):
-    write(p, "".join(dump(x) + "\n" for x in rows))
+    write(p, list(rows))
 
 
 def replay_command(w):
@@ -175,8 +224,17 @@ def replay_command(w):
     return " ".join(["python3", "-B", script, *args])
 
 
+def trace_file(w):
+    p = w / "tool_trace.json"
+    if p.is_file():
+        return p
+    legacy = w / "tool_trace.jsonl"
+    return legacy if legacy.is_file() else p
+
+
 def trace(w, tool, inputs, outputs, **extra):
-    p = w / "tool_trace.jsonl"
+    p = w / "tool_trace.json"
+    existing = lines(p) if p.is_file() else (lines(w / "tool_trace.jsonl") if (w / "tool_trace.jsonl").is_file() else [])
     row = dict(
         tool=tool,
         timestamp=now(),
@@ -185,7 +243,7 @@ def trace(w, tool, inputs, outputs, **extra):
         replay_cmd=replay_command(w),
         **extra,
     )
-    write_lines(p, (lines(p) if p.exists() else []) + [row])
+    write_lines(p, existing + [row])
 
 
 class BatchParser(argparse.ArgumentParser):
@@ -780,184 +838,36 @@ KEYS = set(
 
 
 def contract(case):
-    v = case.get("output_contract")
-    notes = []
-    for _ in range(16):
-        if isinstance(v, str):
-            try:
-                v = json.loads(v)
-            except ValueError:
-                break
-        if not isinstance(v, dict) or not v:
-            break
-        inner = None
-        for k in WRAPS:
-            x = v.get(k)
-            if isinstance(x, str) and x.lstrip().startswith("{"):
-                try:
-                    x = json.loads(x)
-                except ValueError:
-                    continue
-            if isinstance(x, dict) and set(x) & (KEYS | set(WRAPS)):
-                inner = x
-                break
-        if inner is not None:
-            v = inner
-            continue
-        if set(v) == {"result_json"} and v["result_json"] == "result.json":
-            break
-        if (
-            "properties" in v
-            or "$ref" in v
-            or v.get("type") == "object"
-            or "anyOf" in v
-            or "oneOf" in v
-        ):
-            return v, notes
-        props = {
-            k: {"type": t} for k, t in v.items() if isinstance(t, str) and t in TYPES
-        }
-        if props:
-            return (
-                dict(
-                    type="object", properties=props, required=as_list(v.get("required"))
-                ),
-                notes,
-            )
-        break
-    if v:
-        notes.append("text_spec: review original instructions")
-    return load(ROOT / "schemas/result_fallback.schema.json"), notes
+    return hc_discover_output_contract(
+        case, fallback_schema=load(ROOT / "schemas/result_fallback.schema.json")
+    )
 
 
 def deref(s, root):
-    seen = set()
-    while "$ref" in s:
-        ref = s["$ref"]
-        require(ref.startswith("#/") and ref not in seen, "unsupported reference")
-        seen.add(ref)
-        item = root
-        for k in ref[2:].split("/"):
-            item = item[k.replace("~1", "/").replace("~0", "~")]
-        s = {**item, **{k: v for k, v in s.items() if k != "$ref"}}
-    return s
+    return hc_deref(s, root)
 
 
-def validate_against_contract(value, schema, notes=None):
-    def validate(v, s, path):
-        if isinstance(s, bool):
-            return [] if s else [path + " prohibited"]
-        s = deref(s, schema)
-        if notes is not None:
-            for k in sorted(set(s) - KEYS):
-                if "annotation " + k not in notes:
-                    notes.append("annotation " + k)
-        if v is None and s.get("nullable"):
-            return []
-        errors = []
-        for key in ("anyOf", "oneOf", "allOf"):
-            if key in s:
-                xs = [not validate(v, b, path) for b in s[key]]
-                if not dict(anyOf=any(xs), oneOf=sum(xs) == 1, allOf=all(xs))[key]:
-                    errors.append(path + " " + key)
-        if "enum" in s and v not in s["enum"] or "const" in s and v != s["const"]:
-            errors.append(path + " enum/const")
-        ty = s.get("type")
-        if ty and not any(
-            t in TYPES
-            and isinstance(v, TYPES[t])
-            and not (isinstance(v, bool) and t in ("number", "integer"))
-            for t in (ty if isinstance(ty, list) else [ty])
-        ):
-            return errors + [path + " type"]
-        if isinstance(v, dict):
-            props = as_dict(s.get("properties"))
-            errors.extend(
-                path + "." + k + " required"
-                for k in as_list(s.get("required"))
-                if k not in v
-            )
-            for k, x in v.items():
-                child = props[k] if k in props else s.get("additionalProperties", True)
-                if child is not True:
-                    errors += validate(x, child, path + "." + k)
-        elif isinstance(v, list) and "items" in s:
-            for i, x in enumerate(v):
-                errors += validate(x, s["items"], path + f"[{i}]")
-        if isinstance(v, str) and s.get("pattern") and not re.search(s["pattern"], v):
-            errors.append(path + " pattern")
-        if isinstance(v, (str, list, int, float)):
-            n = len(v) if isinstance(v, (str, list)) else v
-            low, high = (
-                ("minLength", "maxLength")
-                if isinstance(v, str)
-                else (
-                    ("minItems", "maxItems")
-                    if isinstance(v, list)
-                    else ("minimum", "maximum")
-                )
-            )
-            if (low in s and n < s[low]) or (high in s and n > s[high]):
-                errors.append(path + " bounds")
-        return errors
-
-    return validate(value, schema, "$")
+def validate_against_contract(value, schema, notes=None, *, root_schema=None, accumulator=None, return_details=False):
+    return hc_validate_against_contract(
+        value,
+        schema,
+        notes=notes,
+        root_schema=root_schema,
+        accumulator=accumulator,
+        return_details=return_details,
+    )
 
 
 def status_of(schema, success):
-    root = deref(schema, schema)
-    props = as_dict(root.get("properties"))
-    if "status" not in props and root.get("additionalProperties") is False:
-        return None
-    s = deref(as_dict(props.get("status")), schema)
-    words = (
-        (
-            "complete",
-            "completed",
-            "ok",
-            "success",
-            "succeeded",
-            "done",
-            "完成",
-            "已完成",
-        )
-        if success
-        else (
-            "partial",
-            "incomplete",
-            "partial_success",
-            "in_progress",
-            "degraded",
-            "failed",
-            "部分完成",
-            "未完成",
-        )
-    )
-    choices = as_list(s.get("enum"))[:]
-    for branch in as_list(s.get("anyOf")) + as_list(s.get("oneOf")):
-        b = deref(branch, schema)
-        choices.extend(as_list(b.get("enum")))
-        if "const" in b:
-            choices.append(b["const"])
-    return next((x for x in choices if str(x).lower() in words), words[0])
+    return hc_status_of(schema, success)
 
 
 def with_status(obj, schema, success):
-    result = dict(obj)
-    state = status_of(schema, success)
-    if state is not None:
-        result["status"] = state
-    return result
+    return hc_with_status(obj, schema, success)
 
 
 def downgrade(obj, schema, errors):
-    result = with_status(obj, schema, False)
-    for k in ("uncertainty", "change_records"):
-        if isinstance(result.get(k), list):
-            result[k] = result[k] + [
-                "blocking_issues " + str(e)[:250] for e in errors[:20]
-            ]
-    return result
+    return hc_downgrade(obj, schema, errors)
 
 
 RULES = load(ROOT / "config/watch_and_dedup_rules.yaml")
@@ -1064,13 +974,21 @@ def inventory(w):
         == load(w / "snapshot_manifest.json")["inventory_sha256"],
         "inventory drift",
     )
-    require(sha(w / "feed_chunks.jsonl") == inv["chunks_sha256"], "chunks drift")
+    require(sha(chunks_file(w)) == inv["chunks_sha256"], "chunks drift")
     return inv
+
+
+def chunks_file(w):
+    p = w / "feed_chunks.json"
+    if p.is_file():
+        return p
+    legacy = w / "feed_chunks.jsonl"
+    return legacy if legacy.is_file() else p
 
 
 def evidence(w):
     return {
-        r["anchor"]: r for r in lines(w / "feed_chunks.jsonl") if not r["in_references"]
+        r["anchor"]: r for r in lines(chunks_file(w)) if not r["in_references"]
     }
 
 
