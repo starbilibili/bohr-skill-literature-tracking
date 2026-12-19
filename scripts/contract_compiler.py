@@ -598,9 +598,15 @@ def _compact_feed_health(fh, level=1):
             out["abnormal_states_retained"] = min(len(abn_states), abn_cap)
 
     issues = _dedup_items(as_list(fh.get("issues")))
-    b_issues = [x for x in issues if as_dict(x).get("severity") == "boundary"]
-    a_issues = [x for x in issues if as_dict(x).get("severity") != "boundary"]
-    kept_issues = b_issues + (a_issues if level == 1 else a_issues[:10])
+    abn_issues = [
+        x for x in issues
+        if as_dict(x).get("severity") == "boundary" or _is_abnormal_health_state(x)
+    ]
+    ok_issues = [
+        x for x in issues
+        if not (as_dict(x).get("severity") == "boundary" or _is_abnormal_health_state(x))
+    ]
+    kept_issues = abn_issues + (ok_issues if level == 1 else ok_issues[:10])
     if "issues" in out:
         out["issues"] = kept_issues
 

@@ -213,6 +213,7 @@ def locked(w, inv, p):
             if expected is not None
             else days == RULES["default_lookback_days"]
             or re.search(rf"(?:lookback\w*|回溯)\D{{0,8}}{days}\b", body, re.I)
+            or re.search(rf"(?<!\d){days}(?:\s*-\s*days?|\s+days?|\s*[天日])?\s*(?:lookback\w*|回溯)", body, re.I)
         ),
         "lookback unsupported",
     )

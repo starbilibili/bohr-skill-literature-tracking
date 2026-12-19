@@ -372,7 +372,7 @@ def main():
             if explicit:
                 add(v, previous)
             return
-        if not previous and any(
+        _has_explicit_hist_key = any(
             k in v
             for k in (
                 "previous_snapshot",
@@ -384,10 +384,32 @@ def main():
                 "watermark_window_end",
                 "previous_window_end",
             )
-        ):
+        )
+        _has_window_end_works = (
+            ("window_end" in v or "window_end_utc" in v)
+            and not any(
+                k in v
+                for k in (
+                    "window_start",
+                    "window_start_utc",
+                    "message",
+                    "resultList",
+                    "meta",
+                    "cursor",
+                    "query",
+                )
+            )
+            and any(
+                k in v
+                for k in (
+                    "works", "items", "records", "papers", "articles", "entries",
+                )
+            )
+        )
+        if not previous and (_has_explicit_hist_key or _has_window_end_works):
             if aid not in hist_refs:
                 hist_refs.append(aid)
-            previous = (
+            previous = _has_window_end_works or (
                 ("watermark_window_end" in v or "previous_window_end" in v)
                 and any(
                     k in v
@@ -397,8 +419,8 @@ def main():
                     )
                 )
             )
-            if not previous and v.get("window_end"):
-                hist_end.append(v["window_end"])
+            if not previous and (v.get("window_end") or v.get("window_end_utc")):
+                hist_end.append(v.get("window_end") or v.get("window_end_utc"))
         if previous:
             for k in ("window_end", "watermark_window_end", "window_end_utc", "previous_window_end"):
                 if v.get(k):
@@ -521,7 +543,9 @@ def main():
                 _txt, _ = decode(src.read_bytes())
                 _non_ref = "\n".join(c["text"] for c in chunks(_txt, aid) if not c["in_references"])
                 if re.search(r"(?:window_start|window_end|lookback|indexed_date|published_date|subscription|订阅|回溯|纳入|排除)", _non_ref, re.I) and (
-                    re.search(r"(?:AND|OR|NOT)", _non_ref) or re.search(r"(?:19|20)\d\d-\d\d-\d\d", _non_ref)
+                    re.search(r"\b(?:AND|OR|NOT)\b", _non_ref)
+                    or re.search(r"(?:19|20)\d\d[-/年]\d{1,2}(?:[-/月]\d{1,2}日?)?", _non_ref)
+                    or re.search(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z.]*\s+\d{1,2},?\s+\d{4}\b", _non_ref, re.I)
                 ):
                     kind = POLICY
             except OSError:
@@ -606,6 +630,8 @@ def main():
                         )
                     else:
                         visit(v, prev)
+                        if kind == FEED and aid in hist_refs and len(rows) == before:
+                            asset["role"] = HISTORY
                     if (
                         kind == FEED
                         and len(rows) == line_start
