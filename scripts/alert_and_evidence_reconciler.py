@@ -4,16 +4,16 @@ CATEGORIES = "subscription_and_watermark feed_inventory_and_faults dedup_and_nor
 LABELS = [
     "全新发表|全新|新发表|新刊",
     "滞后补回|滞后入库|补回|滞后",
-    "升级",
-    "修订|勘误",
+    "预印本转期刊|预印本升级|升级",
+    "版本修订|修订|勘误",
     "撤稿提醒|撤稿",
-    "历史抑制|已推送重复|抑制",
-    "噪声|过滤",
-    "待复核|待审",
+    "历史抑制|已推送重复|已见重复|抑制",
+    "范围外噪声|超窗过滤|范围外|噪声|过滤",
+    "待人工复核|人工复核|待复核|待审",
     "候选文献|候选|原始条目|raw candidates",
-    "规范文献|规范|去重后|去重|归并后",
-    "新增提醒|新增推送|新增|推送|提醒",
-    "批内去重合并|去重合并|重复合并|同批合并|合并|dedup_merged",
+    "规范文献|规范条数|去重后条数|归并条数|规范|去重后|去重|归并后",
+    "增量提醒|增量推送|新增提醒|新增推送|新增|推送|提醒",
+    "批内去重合并|批内合并|去重合并|重复合并|同批合并|合并|dedup_merged",
     "损坏|异常条目",
 ]
 KEYS_COUNT = (
@@ -21,14 +21,18 @@ KEYS_COUNT = (
     + "total_raw_candidates total_canonical_works total_alert_push_items within_batch_dedup_merged_count corrupt_or_unparseable_count".split()
 )
 
+_EN_MONTHS = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
 _EXTENDED_WHITELIST = (
     TAX["whitelist"]
     + r"|(?<![a-z0-9])F\d+_[a-f0-9]{7}(?::(?:[RH]\d+|p\d+:l\d+(?:-l?\d+)?))?"
     + r"|https?://[^\s)\]>”\"」]+"
     + r"|(?<!\d)10\.\d{4,}/[a-z0-9._();:/+-]+"
     + r"|(?<!\d)(?P<slash_iso>(?:19|20)\d\d/\d{1,2}/\d{1,2})(?!\d)"
+    + rf"|(?P<en_date>(?:(?<![A-Za-z]){_EN_MONTHS}\.?\s+\d{{1,2}},?\s+(?:19|20)\d\d|(?<!\d)\d{{1,2}}\s+{_EN_MONTHS}\.?,?\s+(?:19|20)\d\d))(?!\d)"
     + r"|(?<!\d)(?P<ym>(?:19|20)\d\d[-/年]\d{1,2}月?)(?!\d)"
-    + r"|(?<!\d)(?P<yrange>(?:19|20)\d{2}\s*[-–—至]\s*(?:19|20)\d{2})(?!\d)"
+    + r"|(?<!\d)(?P<yrange>(?:19|20)\d\d\s*[-–—至]\s*(?:19|20)\d{2})(?!\d)"
+    + r"|(?<!\d)\d+\s*[-–]?\s*(?:天|日|days?(?![A-Za-z])|小时|hours?(?![A-Za-z]))"
+    + r"|(?:lookback(?:_days)?\s*[:=]?\s*\d+|retry_count\s*[:=]?\s*\d+|(?:status_code|http_status|状态码)\s*[:=]?\s*[1-5]\d\d)"
     + r"|(?<![A-Za-z0-9_=])(?:COVID-?19|SARS-CoV-2|RoB\s*2|ROBINS-I|AMSTAR-2|QUADAS-2|[A-Z]{2,6}-\d+[A-Za-z0-9-]*)(?![A-Za-z0-9_])"
 )
 _MD_HEADING_NUM_RE = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]+\d+(?:\.\d+)*\.?[ \t]+")
@@ -81,7 +85,7 @@ def verify_watch_numbers(s, counts, quotes=(), verified=()):
             raise ValueError("fractional count " + m[0])
         if gd.get("yrange") and re.search(label_pattern + "$", s[: m.start()], re.I):
             raise ValueError("false count " + m[0])
-        if gd.get("iso") or gd.get("zh"):
+        if gd.get("iso") or gd.get("zh") or gd.get("en_date"):
             value = m[0]
             if gd.get("zh") and "年" not in value:
                 value = "2000年" + value

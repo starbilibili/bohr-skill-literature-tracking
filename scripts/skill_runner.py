@@ -573,6 +573,45 @@ def _pick_version_evidence(r, inv, nodes):
     return r["anchors"][0], ""
 
 
+
+_BASE_CONTRACT_FIELDS = frozenset({
+    "case_id", "status", "summary", "subscription_summary", "watermark_window",
+    "conservation_summary", "incremental_alerts", "pending_review",
+    "suppressed_and_filtered_summary", "lifecycle_counts", "feed_health_and_retries",
+    "reference_graph_links", "next_watermark_ref", "claims", "sources",
+    "uncertainty", "change_records", "answers", "missing_metadata_fields",
+    "human_review_items",
+})
+
+
+def _collect_schema_requirements(schema):
+    if not isinstance(schema, dict):
+        return [], [], {}, []
+    root = deref(schema, schema)
+    req = set(as_list(root.get("required")))
+    on_complete = set()
+    for sub in as_list(root.get("allOf")):
+        s_node = deref(sub, schema)
+        if not isinstance(s_node, dict):
+            continue
+        req.update(as_list(s_node.get("required")))
+        if "if" in s_node and "then" in s_node:
+            if_node = deref(s_node["if"], schema)
+            then_node = deref(s_node["then"], schema)
+            st_prop = as_dict(as_dict(if_node.get("properties")).get("status"))
+            if (
+                not st_prop
+                or st_prop.get("const") == "complete"
+                or "complete" in as_list(st_prop.get("enum"))
+            ):
+                on_complete.update(as_list(as_dict(then_node).get("required")))
+    all_req = sorted(req | on_complete)
+    extra_req = sorted(set(all_req) - _BASE_CONTRACT_FIELDS)
+    props = as_dict(root.get("properties"))
+    extra_schemas = {k: deref(props[k], schema) for k in extra_req if k in props}
+    return all_req, extra_req, extra_schemas, sorted(on_complete - _BASE_CONTRACT_FIELDS)
+
+
 def _build_payload_skeleton(ctx, inv, p, d, case, nodes):
     works = d["clusters"]
     alerts_src = [r for r in works if not r["suppress_push"] or r["human_review_required"]]
@@ -639,24 +678,89 @@ def _build_payload_skeleton(ctx, inv, p, d, case, nodes):
     ]
 
     c = d["lifecycle_counts"]
+    win = p["watermark_policy"]
+    hist_refs = inv.get("previous_snapshot_refs") or []
+    schema, _ = contract(case)
+    _, extra_req, extra_schemas, _ = _collect_schema_requirements(schema)
+
+    push_items = [r for r in works if not r["suppress_push"]]
+    rat_by_cw = {x["canonical_work_id"]: x for x in rationales}
     answers = []
     for key, qs in case.items():
         if "question" in key and isinstance(qs, list):
             for j, q in enumerate(qs):
                 qid = as_dict(q).get("id") or as_dict(q).get("question_id") or f"{key}.{j + 1}"
-                ans_text = (
-                    f"候选总数 {c['total_raw_candidates']}，规范文献 {c['total_canonical_works']}，"
-                    f"新增提醒 {c['total_alert_push_items']}，待复核 {c['pending_date_review_count']}；"
-                    "所有判定仅基于本地快照。"
-                )
-                answers.append(
-                    {
-                        "id": qid,
-                        "text": ans_text,
-                        "anchor": first_ctrl["anchor"],
-                        "quote": first_ctrl["quote"],
-                    }
-                )
+                qtxt = scalar(as_dict(q).get("question") or q).lower()
+                ans_anchors = [first_ctrl["anchor"]] if first_ctrl["anchor"] else []
+                ans_quotes = [first_ctrl["quote"]] if first_ctrl["quote"] else []
+                if any(tok in qtxt for tok in ("baseline", "snapshot", "fault", "rate", "boundary", "recover", "基线", "快照", "故障", "限流")):
+                    snap_desc = (
+                        f"已比对历史基线快照 {', '.join(hist_refs)}"
+                        if hist_refs
+                        else "本次为冷启动初始快照（无历史基线）"
+                    )
+                    if disclosures:
+                        f_desc = "存在未恢复边界故障: " + ", ".join(
+                            f"{as_dict(x).get('asset_id')}:{as_dict(x).get('code')}" for x in disclosures[:4]
+                        )
+                    else:
+                        f_desc = "本地导入状态已核验，当前无未恢复边界故障"
+                    ans_text = (
+                        f"{snap_desc}；{f_desc}。"
+                        f"候选总数 {c['total_raw_candidates']}，规范文献 {c['total_canonical_works']}；所有判定仅基于本地快照。"
+                    )
+                else:
+                    bits = []
+                    for r in push_items[:5]:
+                        cw = r["canonical_work_id"]
+                        t = scalar(r.get("title")).strip()
+                        ea = rat_by_cw.get(cw, {}).get("evidence_anchor", "")
+                        lbl = f"{r['alert_id']}({r['lifecycle_category']}"
+                        if t and 8 <= len(t) <= 100 and quote_in_text(t, nodes.get(ea, {}).get("text", "")):
+                            lbl += f":「{t}」)"
+                        else:
+                            lbl += ")"
+                        bits.append(lbl)
+                        rat = rat_by_cw.get(cw)
+                        if rat and rat["evidence_anchor"] not in ans_anchors:
+                            ans_anchors.append(rat["evidence_anchor"])
+                            ans_quotes.append(rat["evidence_quote"])
+                    detail = ("提醒包括 " + "、".join(bits) + "。") if bits else ""
+                    ans_text = (
+                        f"窗口 {win['window_start_utc']} 至 {win['window_end_utc']}："
+                        f"候选总数 {c['total_raw_candidates']}，规范文献 {c['total_canonical_works']}，"
+                        f"新增提醒 {c['total_alert_push_items']}，待复核 {c['pending_date_review_count']}。"
+                        f"{detail}所有判定仅基于本地快照。"
+                    )
+                ans_obj = {
+                    "id": qid,
+                    "text": ans_text,
+                    "anchor": ans_anchors[0] if ans_anchors else first_ctrl["anchor"],
+                    "quote": ans_quotes[0] if ans_quotes else first_ctrl["quote"],
+                }
+                if len(ans_anchors) > 1:
+                    ans_obj["anchors"] = ans_anchors
+                    ans_obj["quotes"] = ans_quotes
+                answers.append(ans_obj)
+
+    contract_values = {}
+    for k in extra_req:
+        spec = as_dict(extra_schemas.get(k))
+        ty = spec.get("type")
+        accepts_str = (ty == "string") or (isinstance(ty, list) and "string" in ty) or (not ty and not spec.get("properties"))
+        if accepts_str:
+            fault_note = "存在未恢复边界故障。" if disclosures else "本地导入状态已恢复，无未恢复边界故障。"
+            val = (
+                f"本地快照 {win['window_start_utc']} 至 {win['window_end_utc']}："
+                f"候选总数 {c['total_raw_candidates']}，规范文献 {c['total_canonical_works']}，"
+                f"新增提醒 {c['total_alert_push_items']}，历史抑制 {c['already_seen_suppressed_count']}，"
+                f"范围外噪声 {c['out_of_scope_noise_count']}，待复核 {c['pending_date_review_count']}；"
+                f"{fault_note}仅限本地快照。"
+            )
+            max_len = spec.get("maxLength")
+            if isinstance(max_len, int) and max_len > 0 and len(val) > max_len:
+                val = f"本地快照：候选 {c['total_raw_candidates']}，规范 {c['total_canonical_works']}，提醒 {c['total_alert_push_items']}。"[:max_len]
+            contract_values[k] = val
 
     uncertainty = ["仅限本地快照与给定水位窗口，未执行在线检索或全文精读，提醒不构成科学结论。"]
     if case.get("missing"):
@@ -670,9 +774,8 @@ def _build_payload_skeleton(ctx, inv, p, d, case, nodes):
         "claims": claims,
         "answers": answers,
         "uncertainty": uncertainty,
-        "contract_values": {},
+        "contract_values": contract_values,
     }
-
 
 def cmd_plan(ctx, args):
     acc = ErrorAccumulator("plan")
@@ -699,28 +802,21 @@ def cmd_plan(ctx, args):
             "uncertainty": ["仅限本地快照，未实际发送，提醒不构成科学结论。"],
             "contract_values": {},
         }
-        req_fields = sorted(schema.get("required") or []) if isinstance(schema, dict) else []
-        extra_req = sorted(
-            set(req_fields)
-            - {
-                "case_id", "status", "subscription_summary", "watermark_window",
-                "conservation_summary", "incremental_alerts", "suppressed_and_filtered_summary",
-                "lifecycle_counts", "feed_health_and_retries", "reference_graph_links",
-                "next_watermark_ref", "claims", "sources", "uncertainty", "change_records",
-            }
-        )
-        props = as_dict(deref(schema, schema).get("properties")) if isinstance(schema, dict) else {}
-        extra_schemas = {k: deref(props[k], schema) for k in extra_req if k in props}
+        req_fields, extra_req, extra_schemas, extra_on_complete = _collect_schema_requirements(schema)
+        wm_s = plan_skel.get("watermark_policy") or {}
         hints = {
             "case_id": inv.get("case_id"),
+            "plan_ready": bool(wm_s.get("window_start_utc") and wm_s.get("window_end_utc")),
             "previous_snapshot_refs": inv.get("previous_snapshot_refs", []),
             "previous_window_ends": inv.get("previous_window_ends", []),
             "issues": inv.get("issues", []),
             "control_anchors": [{"anchor": n["anchor"], "excerpt": n["text"].splitlines()[0][:120]} for n in control_nodes[:12]],
             "required_contract_fields": req_fields,
             "extra_required_contract_fields": extra_req,
+            "extra_required_on_complete": extra_on_complete,
             "extra_required_contract_schemas": extra_schemas,
             "missing_declared": case.get("missing") or [],
+            "prose_rules_hint": "Arabic numbers in answers/contract_values/claims must match machine counts, ISO/valid dates, IDs (CW001/A001/R01/DOI/arXiv/PMID), or sit inside verbatim quotes.",
             "questions": [
                 {"id": as_dict(q).get("id") or as_dict(q).get("question_id") or f"{k}.{j + 1}", "question": q}
                 for k, qs in case.items() if "question" in k and isinstance(qs, list)
@@ -1090,12 +1186,25 @@ def cmd_run_auto(ctx, args):
             return rc
     st = ctx["manager"].load()
     gate = load(ctx["output"] / "gate_report.json") if (ctx["output"] / "gate_report.json").is_file() else {}
+    brief_p = ctx["output"] / "final_reply_brief.md"
+    brief_txt = brief_p.read_text(encoding="utf-8") if brief_p.is_file() else ""
+    res_p = ctx["output"] / "result.json"
+    res_obj = load(res_p) if res_p.is_file() else {}
+    hints_p = ctx["work"] / "skeleton_hints.json"
+    hints_obj = load(hints_p) if hints_p.is_file() else {}
     print(truncate_text_bounded(json.dumps({
         "run_auto": "ok",
         "status": st.get("status"),
+        "result_status": res_obj.get("status"),
+        "result_bytes": res_p.stat().st_size if res_p.is_file() else 0,
         "gate_status": gate.get("status"),
         "gates_passed_count": gate.get("gates_passed_count"),
         "completed_steps": st.get("completed_steps"),
+        "extra_required_contract_fields": hints_obj.get("extra_required_contract_fields", []),
+        "questions_count": len(hints_obj.get("questions") or []),
+        "answers_count": len(res_obj.get("answers") or []),
+        "lifecycle_counts": res_obj.get("lifecycle_counts"),
+        "brief_preview": brief_txt[:900],
         "steps": results,
         "next_cmd": "",
     }, ensure_ascii=False, indent=2), HARD_MAX_CHARS))

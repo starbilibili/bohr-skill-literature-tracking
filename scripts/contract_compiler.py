@@ -18,6 +18,18 @@ CORE_PROTECTED_KEYS = frozenset({
     "uncertainty",
     "change_records",
 })
+SEMANTIC_PROTECTED_KEYS = frozenset({
+    "incremental_alerts",
+    "pending_review",
+    "feed_health_and_retries",
+    "watermark_window",
+    "subscription_summary",
+    "suppressed_and_filtered_summary",
+    "claims",
+    "answers",
+    "sources",
+    "human_review_items",
+})
 ALERT_LIFECYCLE_ORDER = (
     "retraction_or_withdrawal_alert",
     "preprint_to_journal_upgrade",
@@ -357,7 +369,29 @@ def _slim_alert_item(x, item_req=(), level=1):
         "source_feeds", "evidence_anchor", "reason_codes",
         "human_review_required", "suppress_push",
     )
+    keep3 = (
+        "alert_id", "canonical_work_id", "lifecycle_category", "alert_priority",
+        "doi", "arxiv_id", "pmid", "published_date", "indexed_date",
+        "evidence_anchor",
+    )
     out = {}
+    if level >= 3:
+        for k in keep3:
+            if k in x and x[k] not in ("", [], None):
+                out[k] = x[k]
+        if not any(out.get(k) for k in ("doi", "arxiv_id", "pmid")) and x.get("title"):
+            out["title"] = _cap_str(x["title"], 60)
+        if x.get("human_review_required"):
+            out["human_review_required"] = True
+        if x.get("lifecycle_category") in ("preprint_to_journal_upgrade", "erratum_or_version_revision"):
+            for k in ("version_chain_from", "version_chain_to"):
+                if x.get(k):
+                    out[k] = _cap_str(x[k], 64)
+        for k in item_req:
+            if k in x and k not in out:
+                out[k] = x[k]
+        return out
+
     for k in (keep1 if level == 1 else keep2):
         if k in x and x[k] not in ("", [], None):
             v = x[k]
@@ -389,7 +423,7 @@ def _slim_suppressed_item(x):
         if k in x and x[k] not in ("", [], None):
             v = x[k]
             if k == "title":
-                v = _cap_str(v, 160)
+                v = _cap_str(v, 140)
             out[k] = v
     return out
 
@@ -407,29 +441,108 @@ def _slim_source_item(x, item_req=()):
     return out
 
 
+def _alert_salience_key(idx, x):
+    dx = as_dict(x)
+    return (
+        not bool(dx.get("human_review_required")),
+        not bool(dx.get("missing_metadata_fields")),
+        not bool(dx.get("version_chain_from") or dx.get("version_chain_to")),
+        -(len(as_list(dx.get("source_feeds"))) > 1),
+        idx,
+    )
+
+
 def _prioritize_alerts(items):
     by_cat = defaultdict(list)
-    for x in items:
+    for idx, x in enumerate(items):
         cat = as_dict(x).get("lifecycle_category", "")
-        by_cat[cat].append(x)
-    cats = [c for c in ALERT_LIFECYCLE_ORDER if c in by_cat] + [
-        c for c in sorted(by_cat) if c not in ALERT_LIFECYCLE_ORDER
+        by_cat[cat].append((idx, x))
+    for cat in by_cat:
+        by_cat[cat].sort(key=lambda pair: _alert_salience_key(pair[0], pair[1]))
+    prio_order = (
+        "retraction_or_withdrawal_alert",
+        "preprint_to_journal_upgrade",
+        "erratum_or_version_revision",
+        "missing_date_ambiguous",
+        "lagged_backfill_new_to_user",
+        "brand_new_publication",
+    )
+    cats = [c for c in prio_order if c in by_cat] + [
+        c for c in sorted(by_cat) if c not in prio_order
     ]
+    weights = {
+        "retraction_or_withdrawal_alert": 4,
+        "preprint_to_journal_upgrade": 3,
+        "erratum_or_version_revision": 3,
+        "missing_date_ambiguous": 3,
+        "lagged_backfill_new_to_user": 2,
+        "brand_new_publication": 1,
+    }
+    cursors = {c: 0 for c in cats}
     ordered = []
     seen = set()
-    for c in cats:
-        for x in by_cat[c][:2]:
-            h = digest(x)
-            if h not in seen:
-                seen.add(h)
-                ordered.append(x)
-    for c in cats:
-        for x in by_cat[c]:
-            h = digest(x)
-            if h not in seen:
-                seen.add(h)
-                ordered.append(x)
+    remaining = True
+    while remaining:
+        remaining = False
+        for c in cats:
+            rows = by_cat[c]
+            pos = cursors[c]
+            if pos >= len(rows):
+                continue
+            remaining = True
+            step = weights.get(c, 1)
+            taken = 0
+            while pos < len(rows) and taken < step:
+                x = rows[pos][1]
+                pos += 1
+                h = digest(x)
+                if h not in seen:
+                    seen.add(h)
+                    ordered.append(x)
+                    taken += 1
+            cursors[c] = pos
     return ordered
+
+
+def _prioritize_suppressed(items):
+    by_cat = defaultdict(list)
+    for idx, x in enumerate(items):
+        dx = as_dict(x)
+        cat = dx.get("lifecycle_category", "other")
+        salience = (not bool(dx.get("excluded_hits")), not bool(dx.get("version_chain_from")), idx)
+        by_cat[cat].append((salience, x))
+    for cat in by_cat:
+        by_cat[cat].sort(key=lambda t: t[0])
+    cats = sorted(by_cat)
+    cursors = {c: 0 for c in cats}
+    out = []
+    seen = set()
+    remaining = True
+    while remaining:
+        remaining = False
+        for c in cats:
+            rows = by_cat[c]
+            pos = cursors[c]
+            if pos < len(rows):
+                remaining = True
+                x = rows[pos][1]
+                cursors[c] = pos + 1
+                h = digest(x)
+                if h not in seen:
+                    seen.add(h)
+                    out.append(x)
+    return out
+
+
+def _prioritize_ref_edges(items):
+    hi, lo = [], []
+    for x in _dedup_items(items):
+        s = dump(x).lower()
+        if any(tok in s for tok in ("retract", "withdraw", "upgrade", "preprint", "errat", "revis")):
+            hi.append(x)
+        else:
+            lo.append(x)
+    return hi + lo
 
 
 def _prioritize_claims(items):
@@ -451,12 +564,93 @@ def _prioritize_claims(items):
     return first + rest
 
 
-def _prioritize_sources(items):
-    priority_roles = {"control_meta", "subscription_policy", "previous_snapshot"}
+def _is_abnormal_health_state(s):
+    ds = as_dict(s)
+    if ds.get("resolved") is False:
+        return True
+    st_inner = as_dict(ds.get("state"))
+    if st_inner and st_inner.get("resolved") is False:
+        return True
+    txt = dump(s).lower()
+    return any(
+        tok in txt
+        for tok in (
+            "rate_limited", "timeout", "permission_denied", "schema_drift",
+            "partial_page_truncated", "corrupt", "unreadable", "429", "403", "401",
+            "window_anomaly", "anomaly", "error", "failed", "blocked",
+        )
+    )
+
+
+def _compact_feed_health(fh, level=1):
+    out = dict(fh)
+    states = _dedup_items(as_list(fh.get("states")))
+    abn_states = [s for s in states if _is_abnormal_health_state(s)]
+    ok_states = [s for s in states if not _is_abnormal_health_state(s)]
+    ok_cap = 15 if level == 1 else 5
+    abn_cap = len(abn_states) if level == 1 else min(len(abn_states), 60)
+    kept_states = abn_states[:abn_cap] + ok_states[:ok_cap]
+    if "states" in out:
+        out["states"] = kept_states
+        if len(states) > len(kept_states):
+            out["omitted_normal_states"] = len(ok_states) - min(len(ok_states), ok_cap)
+            out["abnormal_states_retained"] = min(len(abn_states), abn_cap)
+
+    issues = _dedup_items(as_list(fh.get("issues")))
+    b_issues = [x for x in issues if as_dict(x).get("severity") == "boundary"]
+    a_issues = [x for x in issues if as_dict(x).get("severity") != "boundary"]
+    kept_issues = b_issues + (a_issues if level == 1 else a_issues[:10])
+    if "issues" in out:
+        out["issues"] = kept_issues
+
+    disclosures = _dedup_items(as_list(fh.get("disclosures")))
+    b_disc = [x for x in disclosures if _is_abnormal_health_state(x) or as_dict(x).get("severity") == "boundary"]
+    o_disc = [x for x in disclosures if x not in b_disc]
+    if "disclosures" in out:
+        out["disclosures"] = b_disc + (o_disc if level == 1 else o_disc[:10])
+    return out
+
+
+def _compact_subscription_summary(sub):
+    out = dict(sub)
+    if isinstance(out.get("evidence"), list):
+        ev_dedup = _dedup_items(out["evidence"])
+        trimmed_ev = []
+        for e in ev_dedup[:24]:
+            if isinstance(e, dict):
+                ne = dict(e)
+                if isinstance(ne.get("quote"), str):
+                    ne["quote"] = _cap_str(ne["quote"], 100)
+                trimmed_ev.append(ne)
+            else:
+                trimmed_ev.append(e)
+        out["evidence"] = trimmed_ev
+    for lk in ("topic_terms", "exclusion_terms", "scope_inclusion", "scope_exclusion", "scope_constraints"):
+        if isinstance(out.get(lk), list):
+            deduped = list(dict.fromkeys(out[lk]))
+            out[lk] = deduped[:24] if len(deduped) > 24 else deduped
+    return out
+
+
+def _faulty_asset_ids(cur):
+    ids = set()
+    fh = as_dict(cur.get("feed_health_and_retries"))
+    for bucket in ("issues", "disclosures", "permission_or_rate_limit", "states"):
+        for x in as_list(fh.get(bucket)):
+            dx = as_dict(x)
+            aid = dx.get("asset_id")
+            if aid and (bucket != "states" or _is_abnormal_health_state(dx)):
+                ids.add(aid)
+    return ids
+
+
+def _prioritize_sources(items, faulty_assets=()):
+    priority_roles = {"control_meta", "subscription_policy", "previous_snapshot", "retry_or_import_state"}
+    faulty = set(faulty_assets)
     hi, lo = [], []
     for x in _dedup_items(items):
         dx = as_dict(x)
-        if dx.get("role") in priority_roles or dx.get("issue"):
+        if dx.get("role") in priority_roles or dx.get("issue") or dx.get("asset_id") in faulty:
             hi.append(x)
         else:
             lo.append(x)
@@ -555,21 +749,26 @@ def compact_result(
     cur = copy.deepcopy(result)
     baseline_states = _valid_states(result, schema, notes)
     req_keys = _schema_required_keys(schema)
-    protected = set(CORE_PROTECTED_KEYS) | req_keys | set(protected_extra)
+    protected = set(CORE_PROTECTED_KEYS) | set(SEMANTIC_PROTECTED_KEYS) | req_keys | set(protected_extra)
     _attach_full_ref(cur, schema, notes, baseline_states)
+    faulty_assets = _faulty_asset_ids(cur)
 
     def under_budget():
         return _max_status_bytes(cur, schema) <= target_bytes
 
-    # Tier 1: Deduplicate and strip redundant per-item fields while retaining items.
+    # Tier 1: Deduplicate and strip verbose fields while retaining 100% of items across all sections.
+    if not under_budget() and isinstance(cur.get("missing_metadata_fields"), dict):
+        non_empty_mm = {k: v for k, v in cur["missing_metadata_fields"].items() if v}
+        _try_set(cur, "missing_metadata_fields", non_empty_mm, schema, notes, baseline_states)
+
     if not under_budget() and isinstance(cur.get("reference_graph_links"), list):
-        _try_set(cur, "reference_graph_links", _dedup_items(cur["reference_graph_links"]), schema, notes, baseline_states)
+        _try_set(cur, "reference_graph_links", _prioritize_ref_edges(cur["reference_graph_links"]), schema, notes, baseline_states)
 
     if not under_budget() and isinstance(cur.get("suppressed_and_filtered_summary"), dict):
         sf = dict(cur["suppressed_and_filtered_summary"])
         orig_items = as_list(sf.get("items"))
         sf_new = dict(sf)
-        sf_new["items"] = [_slim_suppressed_item(x) for x in _dedup_items(orig_items)]
+        sf_new["items"] = [_slim_suppressed_item(x) for x in _prioritize_suppressed(orig_items)]
         if "notes" in sf:
             sf_new["notes"] = list(dict.fromkeys(as_list(sf.get("notes"))))
         _try_set(cur, "suppressed_and_filtered_summary", sf_new, schema, notes, baseline_states)
@@ -579,11 +778,17 @@ def compact_result(
         _try_set(
             cur,
             "sources",
-            [_slim_source_item(x, src_req) for x in _dedup_items(cur["sources"])],
+            [_slim_source_item(x, src_req) for x in _prioritize_sources(cur["sources"], faulty_assets)],
             schema,
             notes,
             baseline_states,
         )
+
+    if not under_budget() and isinstance(cur.get("feed_health_and_retries"), dict):
+        _try_set(cur, "feed_health_and_retries", _compact_feed_health(cur["feed_health_and_retries"], level=1), schema, notes, baseline_states)
+
+    if not under_budget() and isinstance(cur.get("subscription_summary"), dict):
+        _try_set(cur, "subscription_summary", _compact_subscription_summary(cur["subscription_summary"]), schema, notes, baseline_states)
 
     if not under_budget() and isinstance(cur.get("pending_review"), list):
         _, pr_req = _array_constraints(schema, "pending_review")
@@ -598,10 +803,11 @@ def compact_result(
 
     if not under_budget() and isinstance(cur.get("incremental_alerts"), list):
         _, al_req = _array_constraints(schema, "incremental_alerts")
+        prioritized = _prioritize_alerts(_dedup_items(cur["incremental_alerts"]))
         _try_set(
             cur,
             "incremental_alerts",
-            [_slim_alert_item(x, al_req, level=1) for x in _dedup_items(cur["incremental_alerts"])],
+            [_slim_alert_item(x, al_req, level=1) for x in prioritized],
             schema,
             notes,
             baseline_states,
@@ -610,158 +816,153 @@ def compact_result(
     if under_budget():
         return cur, full_result, True
 
-    # Tier 2: Sample secondary detail collections & metadata dicts while keeping priority representatives.
-    if not under_budget() and isinstance(cur.get("missing_metadata_fields"), dict) and result_bytes(cur["missing_metadata_fields"]) > 1024:
-        mm = cur["missing_metadata_fields"]
-        if "missing_metadata_fields" not in protected:
-            _try_drop(cur, "missing_metadata_fields", schema, notes, baseline_states)
-        else:
-            non_empty = {k: v for k, v in mm.items() if v}
-            trimmed_mm = {k: non_empty[k] for k in sorted(non_empty)[:20]}
-            _try_set(cur, "missing_metadata_fields", trimmed_mm, schema, notes, baseline_states)
-
-    if not under_budget() and isinstance(cur.get("human_review_items"), list) and len(cur["human_review_items"]) > 10:
-        min_hr, _ = _array_constraints(schema, "human_review_items")
-        _try_set(cur, "human_review_items", cur["human_review_items"][: max(min_hr, 10)], schema, notes, baseline_states)
-
-    if not under_budget() and isinstance(cur.get("reference_graph_links"), list):
-        min_rg, _ = _array_constraints(schema, "reference_graph_links")
-        links = _dedup_items(cur["reference_graph_links"])
-        for cap in (20, 5, min_rg):
-            if under_budget():
-                break
-            _try_set(cur, "reference_graph_links", links[: max(min_rg, cap)], schema, notes, baseline_states)
-
-    if not under_budget() and isinstance(cur.get("suppressed_and_filtered_summary"), dict):
-        sf = dict(cur["suppressed_and_filtered_summary"])
-        orig_items = as_list(sf.get("items"))
-        orig_notes = list(dict.fromkeys(as_list(sf.get("notes"))))
-        cat_counts = dict(Counter(as_dict(x).get("lifecycle_category", "other") for x in orig_items))
-        for cap in (15, 5, 0):
-            if under_budget():
-                break
-            sf_try = {
-                "items": orig_items[:cap],
-                "notes": orig_notes[: max(5, cap)],
-                "category_counts": cat_counts,
-                "omitted_count": max(0, len(orig_items) - cap),
-            }
-            if not _try_set(cur, "suppressed_and_filtered_summary", sf_try, schema, notes, baseline_states):
-                sf_min = {"items": orig_items[:cap], "notes": orig_notes[: max(5, cap)]}
-                _try_set(cur, "suppressed_and_filtered_summary", sf_min, schema, notes, baseline_states)
-
-    if not under_budget() and isinstance(cur.get("sources"), list):
-        min_src, _ = _array_constraints(schema, "sources")
-        srcs = _prioritize_sources(cur["sources"])
-        for cap in (25, 10, max(min_src, 3), min_src):
-            if under_budget():
-                break
-            _try_set(cur, "sources", srcs[: max(min_src, cap)], schema, notes, baseline_states)
+    # Tier 2: Slim primary alert payload (level=2 then compact micro-dict level=3) BEFORE capping secondary arrays.
+    if isinstance(cur.get("incremental_alerts"), list):
+        _, al_req = _array_constraints(schema, "incremental_alerts")
+        prioritized = _prioritize_alerts(cur["incremental_alerts"])
+        _try_set(cur, "incremental_alerts", [_slim_alert_item(x, al_req, level=2) for x in prioritized], schema, notes, baseline_states)
+        if not under_budget():
+            _try_set(cur, "incremental_alerts", [_slim_alert_item(x, al_req, level=3) for x in prioritized], schema, notes, baseline_states)
 
     if not under_budget() and isinstance(cur.get("pending_review"), list):
-        min_pr, pr_req = _array_constraints(schema, "pending_review")
-        prs = [_slim_alert_item(x, pr_req, level=2) for x in cur["pending_review"]]
-        for cap in (len(prs), 15, 5, min_pr):
-            if under_budget():
-                break
-            _try_set(cur, "pending_review", prs[: max(min_pr, cap)], schema, notes, baseline_states)
-
-    if not under_budget() and isinstance(cur.get("answers"), list):
-        min_ans, _ = _array_constraints(schema, "answers")
-        ans = [
-            {**x, "text": _cap_str(x.get("text", ""), 200), "quote": _cap_str(x.get("quote", ""), 140)}
-            if isinstance(x, dict) else x
-            for x in _dedup_items(cur["answers"])
-        ]
-        for cap in (len(ans), 15, 5, min_ans):
-            if under_budget():
-                break
-            _try_set(cur, "answers", ans[: max(min_ans, cap)], schema, notes, baseline_states)
-
-    if not under_budget() and isinstance(cur.get("claims"), list):
-        min_cl, _ = _array_constraints(schema, "claims")
-        cls = _prioritize_claims(cur["claims"])
-        cls = [
-            {**x, "text": _cap_str(x.get("text", ""), 200), "quote": _cap_str(x.get("quote", ""), 140)}
-            if isinstance(x, dict) else x
-            for x in cls
-        ]
-        for cap in (len(cls), 12, 6, min_cl):
-            if under_budget():
-                break
-            _try_set(cur, "claims", cls[: max(min_cl, cap)], schema, notes, baseline_states)
+        _, pr_req = _array_constraints(schema, "pending_review")
+        prs2 = [_slim_alert_item(x, pr_req, level=2) for x in cur["pending_review"]]
+        _try_set(cur, "pending_review", prs2, schema, notes, baseline_states)
+        if not under_budget():
+            _try_set(cur, "pending_review", [_slim_alert_item(x, pr_req, level=3) for x in prs2], schema, notes, baseline_states)
 
     if under_budget():
         return cur, full_result, True
 
-    # Tier 3: Lean alert schema + prioritized stratified sampling of incremental_alerts.
-    if isinstance(cur.get("incremental_alerts"), list):
-        min_al, al_req = _array_constraints(schema, "incremental_alerts")
-        prioritized = _prioritize_alerts(cur["incremental_alerts"])
-        lean_alerts = [_slim_alert_item(x, al_req, level=2) for x in prioritized]
-        if _try_set(cur, "incremental_alerts", lean_alerts, schema, notes, baseline_states) and under_budget():
-            return cur, full_result, True
-        cur_alerts = cur.get("incremental_alerts", [])
-        if _binary_search_prefix(cur, "incremental_alerts", cur_alerts, min_al, schema, notes, baseline_states, target_bytes):
-            return cur, full_result, True
+    # Tier 3: Compact secondary metadata with non-zero semantic floors (NEVER zero non-empty arrays).
+    if not under_budget() and isinstance(cur.get("missing_metadata_fields"), dict) and result_bytes(cur["missing_metadata_fields"]) > 1024:
+        mm = {k: v for k, v in cur["missing_metadata_fields"].items() if v}
+        trimmed_mm = {k: mm[k] for k in sorted(mm)[:20]}
+        _try_set(cur, "missing_metadata_fields", trimmed_mm, schema, notes, baseline_states)
 
-    # Tier 4: Drop non-protected optional fields & shrink remaining internal lists.
-    drop_order = (
-        "human_review_items",
-        "missing_metadata_fields",
-        "answers",
-        "pending_review",
-        "subscription_summary",
-        "watermark_window",
-        "feed_health_and_retries",
-        "reference_graph_links",
-        "suppressed_and_filtered_summary",
-        "claims",
-        "sources",
-        "incremental_alerts",
-    )
-    for k in drop_order:
-        if under_budget():
-            break
-        if k not in protected:
-            _try_drop(cur, k, schema, notes, baseline_states)
+    if not under_budget() and isinstance(cur.get("human_review_items"), list) and len(cur["human_review_items"]) > 12:
+        min_hr, _ = _array_constraints(schema, "human_review_items")
+        _try_set(cur, "human_review_items", cur["human_review_items"][: max(min_hr, 12)], schema, notes, baseline_states)
 
-    if not under_budget() and isinstance(cur.get("subscription_summary"), dict):
-        sub = dict(cur["subscription_summary"])
-        for lk in ("evidence", "topic_terms", "exclusion_terms", "scope_inclusion", "scope_exclusion", "scope_constraints"):
-            if isinstance(sub.get(lk), list) and len(sub[lk]) > 8:
-                sub[lk] = sub[lk][:8]
-        _try_set(cur, "subscription_summary", sub, schema, notes, baseline_states)
+    if not under_budget() and isinstance(cur.get("reference_graph_links"), list) and cur["reference_graph_links"]:
+        min_rg, _ = _array_constraints(schema, "reference_graph_links")
+        links = _prioritize_ref_edges(cur["reference_graph_links"])
+        rg_floor = max(min_rg, min(len(links), 3))
+        for cap in (20, 8, rg_floor):
+            if under_budget():
+                break
+            _try_set(cur, "reference_graph_links", links[: max(rg_floor, min(len(links), cap))], schema, notes, baseline_states)
 
+    if not under_budget() and isinstance(cur.get("suppressed_and_filtered_summary"), dict):
+        sf = dict(cur["suppressed_and_filtered_summary"])
+        orig_items = _prioritize_suppressed(as_list(sf.get("items")))
+        orig_notes = list(dict.fromkeys(as_list(sf.get("notes"))))
+        cat_counts = dict(Counter(as_dict(x).get("lifecycle_category", "other") for x in orig_items))
+        sup_floor = min(len(orig_items), max(1, len(cat_counts))) if orig_items else 0
+        for cap in (15, 5, sup_floor):
+            if under_budget():
+                break
+            kept_sup = orig_items[:cap]
+            sf_try = {
+                "items": kept_sup,
+                "notes": orig_notes[: max(5, cap)],
+                "category_counts": cat_counts,
+                "omitted_count": max(0, len(orig_items) - len(kept_sup)),
+            }
+            if not _try_set(cur, "suppressed_and_filtered_summary", sf_try, schema, notes, baseline_states):
+                sf_min = {"items": kept_sup, "notes": orig_notes[: max(5, cap)]}
+                _try_set(cur, "suppressed_and_filtered_summary", sf_min, schema, notes, baseline_states)
+
+    if not under_budget() and isinstance(cur.get("sources"), list) and cur["sources"]:
+        min_src, _ = _array_constraints(schema, "sources")
+        srcs = _prioritize_sources(cur["sources"], faulty_assets)
+        src_floor = max(min_src, min(len(srcs), 5))
+        for cap in (25, 12, src_floor):
+            if under_budget():
+                break
+            _try_set(cur, "sources", srcs[: max(src_floor, min(len(srcs), cap))], schema, notes, baseline_states)
+
+    if not under_budget() and isinstance(cur.get("answers"), list):
+        ans = [
+            {**x, "text": _cap_str(x.get("text", ""), 220), "quote": _cap_str(x.get("quote", ""), 120)}
+            if isinstance(x, dict) else x
+            for x in _dedup_items(cur["answers"])
+        ]
+        _try_set(cur, "answers", ans, schema, notes, baseline_states)
+
+    if not under_budget() and isinstance(cur.get("claims"), list) and cur["claims"]:
+        min_cl, _ = _array_constraints(schema, "claims")
+        cls = _prioritize_claims(cur["claims"])
+        cls = [
+            {**x, "text": _cap_str(x.get("text", ""), 180), "quote": _cap_str(x.get("quote", ""), 110)}
+            if isinstance(x, dict) else x
+            for x in cls
+        ]
+        cl_floor = max(min_cl, min(len(cls), 6))
+        for cap in (len(cls), 12, cl_floor):
+            if under_budget():
+                break
+            _try_set(cur, "claims", cls[: max(cl_floor, min(len(cls), cap))], schema, notes, baseline_states)
+
+    if under_budget():
+        return cur, full_result, True
+
+    # Tier 4: Abnormal-first tightening of feed_health / pending_review / optional missing_metadata_fields.
     if not under_budget() and isinstance(cur.get("feed_health_and_retries"), dict):
-        fh = dict(cur["feed_health_and_retries"])
-        for lk in ("states", "issues", "disclosures"):
-            if isinstance(fh.get(lk), list) and len(fh[lk]) > 15:
-                fh[lk] = fh[lk][:15]
-        _try_set(cur, "feed_health_and_retries", fh, schema, notes, baseline_states)
+        _try_set(cur, "feed_health_and_retries", _compact_feed_health(cur["feed_health_and_retries"], level=2), schema, notes, baseline_states)
 
-    if not under_budget() and isinstance(cur.get("incremental_alerts"), list):
+    if not under_budget() and isinstance(cur.get("pending_review"), list) and cur["pending_review"]:
+        min_pr, pr_req = _array_constraints(schema, "pending_review")
+        prs3 = [_slim_alert_item(x, pr_req, level=3) for x in cur["pending_review"]]
+        pr_floor = max(min_pr, min(len(prs3), 3))
+        for cap in (len(prs3), 15, 5, pr_floor):
+            if under_budget():
+                break
+            _try_set(cur, "pending_review", prs3[: max(pr_floor, min(len(prs3), cap))], schema, notes, baseline_states)
+
+    if not under_budget() and "missing_metadata_fields" not in protected:
+        _try_drop(cur, "missing_metadata_fields", schema, notes, baseline_states)
+
+    # Tier 5: Stratified salient-first sampling of incremental_alerts ONLY after compact micro-dict & secondary tightening.
+    if not under_budget() and isinstance(cur.get("incremental_alerts"), list) and cur["incremental_alerts"]:
         min_al, _ = _array_constraints(schema, "incremental_alerts")
-        if _binary_search_prefix(cur, "incremental_alerts", cur["incremental_alerts"], min_al, schema, notes, baseline_states, target_bytes):
-            return cur, full_result, True
+        cur_alerts = cur.get("incremental_alerts", [])
+        n_total_alerts = len(cur_alerts)
+        n_cats = len({as_dict(x).get("lifecycle_category") for x in cur_alerts if as_dict(x).get("lifecycle_category")})
+        floor_alerts = max(min_al, min(n_cats, n_total_alerts))
+        _binary_search_prefix(cur, "incremental_alerts", cur_alerts, floor_alerts, schema, notes, baseline_states, target_bytes)
+        kept_alerts = len(cur.get("incremental_alerts", []))
+        if kept_alerts < n_total_alerts and isinstance(cur.get("change_records"), list):
+            note = f"compacted incremental_alerts {kept_alerts}/{n_total_alerts} salient-first (full in {INDEX_RESULT_FULL_REL})"
+            if note not in cur["change_records"]:
+                _try_set(cur, "change_records", cur["change_records"] + [note], schema, notes, baseline_states)
 
-    # Tier 5: Emergency guard if residual oversized lists/strings remain.
+    # Emergency guard if residual oversized lists/strings remain (never drops protected keys).
     for k in sorted(cur):
         if under_budget():
             break
-        if k in ("case_id", "status", "next_watermark_ref", "conservation_summary", "lifecycle_counts", "result_full_ref"):
+        if k in ("case_id", "status", "result_full_ref") or k in protected:
             continue
         v = cur[k]
         if isinstance(v, list):
             min_k, _ = _array_constraints(schema, k)
-            if k in ("uncertainty", "change_records"):
-                kept = v[-max(min_k, min(len(v), 20)) :] if len(v) > 20 else v
-                _try_set(cur, k, kept, schema, notes, baseline_states)
-            else:
-                _binary_search_prefix(cur, k, v, min_k, schema, notes, baseline_states, target_bytes)
+            _binary_search_prefix(cur, k, v, min_k, schema, notes, baseline_states, target_bytes)
         elif isinstance(v, str) and len(v) > 512 and k not in req_keys:
             _try_set(cur, k, _cap_str(v, 512), schema, notes, baseline_states)
 
+    if _max_status_bytes(cur, schema) > threshold_bytes:
+        for lk in ("uncertainty", "change_records"):
+            if _max_status_bytes(cur, schema) <= threshold_bytes:
+                break
+            if isinstance(cur.get(lk), list) and len(cur[lk]) > 20:
+                min_k, _ = _array_constraints(schema, lk)
+                kept = cur[lk][-max(min_k, min(len(cur[lk]), 20)) :]
+                _try_set(cur, lk, kept, schema, notes, baseline_states)
+        if _max_status_bytes(cur, schema) > threshold_bytes and isinstance(cur.get("incremental_alerts"), list):
+            min_al, _ = _array_constraints(schema, "incremental_alerts")
+            _binary_search_prefix(cur, "incremental_alerts", cur["incremental_alerts"], min_al, schema, notes, baseline_states, threshold_bytes)
+
+    require(_max_status_bytes(cur, schema) <= threshold_bytes, "compacted result exceeds budget")
     return cur, full_result, True
 
 

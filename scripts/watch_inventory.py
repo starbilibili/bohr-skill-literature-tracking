@@ -382,11 +382,21 @@ def main():
                 "seen_arxiv_ids",
                 "seen_ids",
                 "watermark_window_end",
+                "previous_window_end",
             )
         ):
             if aid not in hist_refs:
                 hist_refs.append(aid)
-            previous = "watermark_window_end" in v and "works" in v
+            previous = (
+                ("watermark_window_end" in v or "previous_window_end" in v)
+                and any(
+                    k in v
+                    for k in (
+                        "works", "items", "records", "papers", "articles",
+                        "entries", "already_seen", "seen_works", "previous_snapshot",
+                    )
+                )
+            )
             if not previous and v.get("window_end"):
                 hist_end.append(v["window_end"])
         if previous:
@@ -396,10 +406,29 @@ def main():
         for k in ("feed_status", "import_states", "retry_states", "feed_health_states"):
             if v.get(k):
                 state(v[k])
+        _bib_rec = any(
+            k.lower() in ("title", "doi", "arxiv_id", "pmid", "display_name", "arxiv", "doi_norm", "标题", "ti", "t1")
+            for k in v
+        )
+        _explicit_fault_keys = {
+            "http_status", "http_code", "status_code", "error", "errors",
+            "error_code", "error_message", "rate_limited", "timeout",
+            "schema_drift", "partial_page_truncated", "http_429", "permission_denied",
+            "retry_count",
+        }
         if any(k.lower() in FAULT_FIELDS for k in v):
-            state({k: val for k, val in v.items()
-                   if k.lower() in FAULT_FIELDS | {"resolved", "source", "message", "code", "reason"}
-                   and not (k.lower() == "message" and isinstance(val, (dict, list)))})
+            _cand_state = {
+                k: val for k, val in v.items()
+                if k.lower() in FAULT_FIELDS | {"resolved", "source", "message", "code", "reason"}
+                and not (k.lower() == "message" and isinstance(val, (dict, list)))
+            }
+            if (
+                kind == STATE
+                or not _bib_rec
+                or any(k.lower() in _explicit_fault_keys for k in v)
+                or bool(fault_codes(_cand_state))
+            ):
+                state(_cand_state)
         for k in ("edges", "reference_graph", "reference_graph_edges"):
             for x in many(v.get(k)):
                 edges.append(dict(asset_id=aid, edge=x))
@@ -466,11 +495,19 @@ def main():
             and not set(v)
             & set(
                 TAX["skip"]
-                + ["status", "feed_status", "import_states", "reference_graph", "edges"]
+                + [
+                    "status", "feed_status", "import_states", "retry_states",
+                    "feed_health_states", "reference_graph", "reference_graph_edges",
+                    "edges", "window_end", "watermark_window_end", "previous_window_end",
+                ]
             )
         ):
             add(v, previous)
 
+    has_explicit_policy = any(
+        not m.get("directory") and role(m["relpath"]) == POLICY
+        for m in manifest
+    )
     for m in manifest:
         if m.get("directory"):
             continue
@@ -479,6 +516,16 @@ def main():
         ext = src.suffix.lower()
         aid = "F" + str(len(assets) + 1).zfill(3) + "_" + digest(rel)[:7]
         kind = CONTROL if src in (task, case_path) else role(rel)
+        if not has_explicit_policy and kind == DOC and ext in (".md", ".txt") and not m.get("issue"):
+            try:
+                _txt, _ = decode(src.read_bytes())
+                _non_ref = "\n".join(c["text"] for c in chunks(_txt, aid) if not c["in_references"])
+                if re.search(r"(?:window_start|window_end|lookback|indexed_date|published_date|subscription|订阅|回溯|纳入|排除)", _non_ref, re.I) and (
+                    re.search(r"(?:AND|OR|NOT)", _non_ref) or re.search(r"(?:19|20)\d\d-\d\d-\d\d", _non_ref)
+                ):
+                    kind = POLICY
+            except OSError:
+                pass
         asset = dict(**m, asset_id=aid, role=kind, format=ext.lstrip("."))
         assets.append(asset)
         if m.get("issue"):
@@ -497,6 +544,9 @@ def main():
             issue("noise_asset")
             continue
         before = len(rows)
+        hist_before = len(history)
+        health_before = len(health)
+        issues_before = len(issues)
         diag = []
         prev = kind == HISTORY
         if prev:
@@ -571,9 +621,23 @@ def main():
                                 "works",
                                 "edges",
                                 "reference_graph",
+                                "reference_graph_edges",
                                 "feed_status",
                                 "import_states",
+                                "retry_states",
+                                "feed_health_states",
                                 "status",
+                                "previous_snapshot",
+                                "already_seen",
+                                "seen_works",
+                                "seen_dois",
+                                "seen_arxiv_ids",
+                                "seen_ids",
+                                "seen",
+                                "seen_titles",
+                                "watermark_window_end",
+                                "previous_window_end",
+                                "local_import_states",
                             ]
                             + TAX["skip"]
                         )
@@ -628,6 +692,11 @@ def main():
             add(None)
         for code in diag:
             issue(code)
+        if kind == FEED and len(rows) == before:
+            if len(history) > hist_before or aid in hist_refs:
+                asset["role"] = HISTORY
+            elif len(health) > health_before and len(issues) == issues_before:
+                asset["role"] = STATE
         asset["records"] = len(rows) - before
     if not rows and not any(x["role"] == FEED for x in assets):
         asset = next(x for x in assets if x["relpath"] == str(case_path.relative_to(i)))
