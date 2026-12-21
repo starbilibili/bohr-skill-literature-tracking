@@ -59,7 +59,7 @@ def role(rel):
         return FEED
     if re.search("import_state|retry|feed_status|health|log$", p.stem):
         return STATE
-    if p.suffix in (".json", ".jsonl", ".csv", ".tsv", ".xlsx", ".ndjson"):
+    if p.suffix in (".json", ".jsonl", ".csv", ".tsv", ".xlsx", ".ndjson", ".xml", ".rss", ".atom"):
         return FEED
     return DOC if p.suffix in (".md", ".txt", ".pdf") else NOISE
 
@@ -115,9 +115,207 @@ def date_value(v):
     if isinstance(v, dict):
         parts = as_list(v.get("date-parts"))
         if parts:
-            return "-".join(str(n).zfill(2) for n in as_list(parts[0]))
-        v = v.get("date-time") or v.get("date")
-    return scalar(v).replace("/", "-").rstrip("-")
+            nums = [n for n in as_list(parts[0]) if n is not None and str(n).strip() != ""]
+            if nums:
+                return "-".join(str(n).zfill(2) for n in nums)
+        if v.get("year"):
+            nums = [v.get("year"), v.get("month"), v.get("day")]
+            nums = [n for n in nums if n is not None and str(n).strip() != ""]
+            if nums:
+                return "-".join(str(n).zfill(2) for n in nums)
+        v = v.get("date-time") or v.get("date") or v.get("timestamp")
+    s = scalar(v).strip()
+    if re.fullmatch(r"(?:19|20)\d{6}", s):
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+    return s.replace("/", "-").rstrip("-")
+
+
+def _reconstruct_inverted_abstract(inv_idx):
+    if not isinstance(inv_idx, dict) or not inv_idx:
+        return ""
+    pos_words = []
+    for word, positions in inv_idx.items():
+        if not isinstance(word, str):
+            continue
+        for pos in as_list(positions):
+            if isinstance(pos, int) and pos >= 0:
+                pos_words.append((pos, word))
+    if not pos_words:
+        return ""
+    pos_words.sort(key=lambda x: x[0])
+    return " ".join(w for _, w in pos_words)
+
+
+def _xml_local(tag):
+    return tag.rsplit("}", 1)[-1].lower() if isinstance(tag, str) else ""
+
+
+def _xml_text(el):
+    if el is None:
+        return ""
+    return re.sub(r"\s+", " ", "".join(el.itertext())).strip()
+
+
+def _parse_xml_feed(text, diag):
+    root = ET.fromstring(text)
+    rtag = _xml_local(root.tag)
+    entries = []
+    fmt = "xml"
+    if rtag == "feed":
+        fmt = "atom"
+        entries = [el for el in list(root) if _xml_local(el.tag) == "entry"]
+    elif rtag in ("rss", "rdf"):
+        fmt = "rss"
+        for ch in root.iter():
+            if _xml_local(ch.tag) == "item":
+                entries.append(ch)
+    elif rtag == "pubmedarticleset":
+        fmt = "pubmed_xml"
+        entries = [el for el in root.iter() if _xml_local(el.tag) == "pubmedarticle"]
+    else:
+        for ch in root.iter():
+            if _xml_local(ch.tag) in ("entry", "item", "record", "article", "work"):
+                entries.append(ch)
+        if not entries and rtag not in ("records", "works", "items", "articles", "channel"):
+            diag.append("schema_drift")
+            return [], fmt
+
+    parsed = []
+    def _xml_attr(node, attr):
+        for ak, av in node.attrib.items():
+            if ak.lower() == attr:
+                return av
+        return ""
+
+    for el in entries:
+        parent_of = {ch: par for par in el.iter() for ch in par}
+        rec = {}
+        authors = []
+        links = []
+        cats = []
+        abstracts = []
+        pub_date = ""
+        upd_date = ""
+        retracted_flag = False
+        for sub in el.iter():
+            t = _xml_local(sub.tag)
+            ptag = _xml_local(parent_of[sub].tag) if sub in parent_of else ""
+            txt = _xml_text(sub)
+            if t == "articletitle" and txt:
+                rec["title"] = txt
+            elif t == "title" and ptag not in ("journal", "source", "channel") and not rec.get("title") and txt:
+                rec["title"] = txt
+            elif t in ("summary", "description", "content", "abstracttext") and txt:
+                if txt not in abstracts:
+                    abstracts.append(txt)
+            elif t == "author":
+                nm = ""
+                last = ""
+                fore = ""
+                for c in sub:
+                    ct = _xml_local(c.tag)
+                    ctxt = _xml_text(c)
+                    if ct == "name" and ctxt:
+                        nm = ctxt
+                    elif ct == "lastname" and ctxt:
+                        last = ctxt
+                    elif ct in ("forename", "firstname", "initials") and not fore and ctxt:
+                        fore = ctxt
+                full = nm or (", ".join(filter(None, [last, fore]))) or _xml_text(sub)
+                if full and full not in authors:
+                    authors.append(full)
+            elif t == "creator" and txt and txt not in authors:
+                authors.append(txt)
+            elif t == "link":
+                href = sub.get("href") or txt
+                if href:
+                    links.append(href)
+                    if not rec.get("url") and (sub.get("rel") in (None, "", "alternate")):
+                        rec["url"] = href
+            elif t == "id" and txt and not rec.get("id"):
+                rec["id"] = txt
+                links.append(txt)
+            elif t in ("doi", "elocationid") and txt and not rec.get("doi"):
+                if t == "doi" or _xml_attr(sub, "eidtype").lower() == "doi" or "10." in txt:
+                    rec["doi"] = txt
+            elif t == "articleid" and txt:
+                idt = _xml_attr(sub, "idtype").lower()
+                if idt == "doi" and not rec.get("doi"):
+                    rec["doi"] = txt
+                elif idt == "pubmed" and not rec.get("pmid"):
+                    rec["pmid"] = txt
+                elif idt == "pmc" and not rec.get("pmcid"):
+                    rec["pmcid"] = txt
+            elif t == "pmid" and txt and not rec.get("pmid"):
+                rec["pmid"] = txt
+            elif t == "identifier" and txt:
+                low = txt.lower()
+                if "10." in low and not rec.get("doi"):
+                    rec["doi"] = re.sub(r"^doi:\s*", "", txt, flags=re.I)
+                elif "arxiv" in low and not rec.get("arxiv_id"):
+                    rec["arxiv_id"] = txt
+            elif t in ("journal_ref", "publicationname", "source") and txt and not rec.get("journal"):
+                rec["journal"] = txt
+            elif t == "journal":
+                for c in sub:
+                    if _xml_local(c.tag) in ("title", "isoabbreviation") and _xml_text(c) and not rec.get("journal"):
+                        rec["journal"] = _xml_text(c)
+                        break
+            elif t in ("published", "pubdate") and not pub_date:
+                if txt and len(list(sub)) == 0:
+                    pub_date = txt
+                elif len(list(sub)) > 0:
+                    yr = _xml_text(next((c for c in sub if _xml_local(c.tag) == "year"), None))
+                    mo = _xml_text(next((c for c in sub if _xml_local(c.tag) == "month"), None))
+                    dy = _xml_text(next((c for c in sub if _xml_local(c.tag) == "day"), None))
+                    if yr and mo and dy:
+                        pub_date = f"{yr}-{mo.zfill(2) if mo.isdigit() else mo}-{dy.zfill(2)}"
+                    elif txt:
+                        pub_date = txt
+            elif t in ("updated", "indexed", "daterevised", "datecompleted") and not upd_date and txt:
+                if len(list(sub)) == 0:
+                    upd_date = txt
+                else:
+                    yr = _xml_text(next((c for c in sub if _xml_local(c.tag) == "year"), None))
+                    mo = _xml_text(next((c for c in sub if _xml_local(c.tag) == "month"), None))
+                    dy = _xml_text(next((c for c in sub if _xml_local(c.tag) == "day"), None))
+                    if yr and mo and dy:
+                        upd_date = f"{yr}-{mo.zfill(2)}-{dy.zfill(2)}"
+            elif t == "date" and txt and not pub_date:
+                pub_date = txt
+            elif t == "category":
+                term = sub.get("term") or txt
+                if term:
+                    cats.append(term)
+            elif t in ("publicationtype", "comment", "update_type", "type") and txt:
+                cats.append(txt)
+                if re.search(r"retract|withdraw", txt, re.I):
+                    retracted_flag = True
+        if abstracts:
+            rec["abstract"] = " ".join(abstracts)
+        if authors:
+            rec["authors"] = authors
+        if links:
+            rec["links"] = links
+            if not rec.get("url"):
+                rec["url"] = links[0]
+        if pub_date:
+            rec["published_date"] = pub_date
+        if upd_date:
+            rec["indexed_date"] = upd_date
+        if cats:
+            rec["keywords"] = cats
+            if any(re.search(r"retract|withdraw", c, re.I) for c in cats):
+                rec["update_type"] = "retraction"
+                retracted_flag = True
+            elif any(re.search(r"errat|corrigend|correct", c, re.I) for c in cats):
+                rec["update_type"] = "erratum"
+        if retracted_flag:
+            rec["is_retracted"] = True
+        if fmt == "atom" and rec.get("id") and "arxiv.org" in rec["id"].lower() and not rec.get("journal"):
+            rec.setdefault("type", "preprint")
+        parsed.append(rec)
+    return parsed, fmt
 
 
 def record(raw):
@@ -161,8 +359,14 @@ def record(raw):
                     r"\s+and\s+|;\s*|,\s*(?=[^,]+ [A-Z]{1,3}(?:,|$))", latex(scalar(a))
                 )
             )
+    if not names and isinstance(d.get("authors_parsed"), list):
+        for ap in d["authors_parsed"]:
+            if isinstance(ap, list) and ap:
+                names.append(", ".join(str(x).strip() for x in ap[:2] if str(x).strip()))
     title = latex(val("title", "ti", "t1", "display_name", "标题", "题名"))
-    abstract = val("abstract", "abstracttext", "ab", "n2", "摘要")
+    abstract = val("abstract", "abstracttext", "ab", "n2", "summary", "description", "摘要")
+    if not abstract and isinstance(d.get("abstract_inverted_index"), dict):
+        abstract = _reconstruct_inverted_abstract(d["abstract_inverted_index"])
     for key, src in [("title", title), ("abstract", abstract)]:
         if "\n" in src:
             cleaned = "\n".join(
@@ -183,8 +387,10 @@ def record(raw):
         or scalar(ids.get("pmid"))
         or (val("id") if val("source") == "MED" else ""),
         pmcid=val("pmcid") or scalar(ids.get("pmcid")),
-        journal=val(
-            "container_title", "journal", "journaltitle", "jo", "jf", "t2", "期刊"
+        journal=(
+            val("container_title", "journal", "journal_ref", "journaltitle", "jo", "jf", "t2", "期刊")
+            or scalar(as_dict(as_dict(d.get("primary_location")).get("source")).get("display_name"))
+            or scalar(as_dict(d.get("host_venue")).get("display_name"))
         ),
         published_date=date_value(
             get(
@@ -201,6 +407,7 @@ def record(raw):
                 "py",
                 "出版日期",
             )
+            or (as_dict(as_list(d.get("versions"))[0]).get("created") if as_list(d.get("versions")) else "")
         ),
         indexed_date=date_value(
             get(
@@ -212,12 +419,25 @@ def record(raw):
                 "date_added",
                 "local_import_time",
                 "indexed_at",
+                "update_date",
+                "updated_date",
+                "updated",
+                "deposited",
+                "created_date",
+                "created",
                 "入库日期",
             )
         ),
         year=val("year", "pubyear", "py", "publication_year"),
         type=val("type", "ty", "version_state"),
-        version=val("version", "m1", "arxiv_version"),
+        version=(
+            val("version", "m1", "arxiv_version")
+            or (
+                scalar(as_dict(as_list(d.get("versions"))[-1]).get("version"))
+                if as_list(d.get("versions"))
+                else ""
+            )
+        ),
         keywords=many(get("keywords", "kw", "keywordlist")),
         citation_count=get(
             "citedbycount", "cited_by_count", "is_referenced_by_count", "citation_count"
@@ -464,6 +684,8 @@ def main():
             asset["format"] = "europepmc"
             visit(as_dict(v["resultList"]).get("result"), previous, True)
             return
+        if "meta" in v and isinstance(v.get("results"), list) and asset.get("format") == "json":
+            asset["format"] = "openalex"
         if any(
             k.lower()
             in (
@@ -669,6 +891,11 @@ def main():
                         )
                     ):
                         issue("schema_drift")
+            elif ext in (".xml", ".rss", ".atom"):
+                xml_rows, xml_fmt = _parse_xml_feed(text, diag)
+                asset["format"] = xml_fmt
+                for x in xml_rows:
+                    add(x, prev)
             elif ext == ".bib":
                 for x in bib_entries(text, diag):
                     add(x, prev)

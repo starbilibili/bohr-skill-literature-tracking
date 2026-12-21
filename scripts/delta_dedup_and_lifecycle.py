@@ -38,11 +38,15 @@ def embedded_arxiv(r):
     # Restrict fallback matching to arXiv identifiers, not arbitrary DOI suffixes.
     links = [r["doi"]]
     for key, value in r["raw"].items():
-        if key.lower() in ("url", "ur"):
-            links.extend(many(value))
+        if key.lower() in ("url", "ur", "id", "link", "links"):
+            for item in many(value):
+                if isinstance(item, dict):
+                    links.extend(x for x in (item.get("href"), item.get("url"), item.get("id")) if x)
+                else:
+                    links.append(item)
     for link in links:
         match = re.search(
-            r"(?:10\.48550/arxiv\.|(?:^|//)(?:www\.|export\.)?arxiv\.org/(?:abs|pdf|html)/)"
+            r"(?:10\.48550/arxiv\.|oai:arxiv\.org:|(?:^|//)(?:www\.|export\.)?arxiv\.org/(?:abs|pdf|html)/)"
             + RULES["arxiv"] + r"(?![a-z0-9])",
             scalar(link).lower(),
         )
@@ -108,10 +112,11 @@ def version_facts(r):
     fields = RETRACTION_FIELDS.union(UPDATE_FIELDS, (
         "relation", "update-to", "eprint", "arxiv_id", "arxiv", "arxiv_base_id",
         "arxiv_version", "version", "m1", "doi", "do", "doi_norm", "ty", "journal",
+        "versions", "comments", "comment",
     ))
     facts = {k: v for k, v in r["raw"].items() if k.lower() in fields}
     if embedded_arxiv(r):
-        facts.update({k: v for k, v in r["raw"].items() if k.lower() in ("url", "ur")})
+        facts.update({k: v for k, v in r["raw"].items() if k.lower() in ("url", "ur", "id", "link", "links")})
     if re.match(RETRACTION_TITLE, r["title"], re.I) or re.match(CORRECTION_TITLE, r["title"], re.I):
         facts["title"] = r["title"]
     return facts
@@ -141,6 +146,8 @@ def flags(r, k):
             r["type"].lower()
             in (
                 "article",
+                "article-journal",
+                "paper-conference",
                 "jour",
                 "journal-article",
                 "proceedings-article",
@@ -226,7 +233,7 @@ def compute(inv, p):
     m = p["watermark_policy"]
     start = m["window_start_utc"]
     end = m["window_end_utc"]
-    dt = lambda s: datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    dt = lambda s: datetime.datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", s.replace("Z", "+00:00")))
     low = dt(start) - datetime.timedelta(days=m["lookback_days"])
 
     def within(z, back=False):

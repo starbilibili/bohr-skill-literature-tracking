@@ -8,6 +8,7 @@ def utc(value):
         en = re.fullmatch(r"([a-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})", s, re.I)
         rev = re.fullmatch(r"(\d{1,2})\s+([a-z]+)\.?,?\s+(\d{4})", s, re.I)
         zh = re.fullmatch(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]", s)
+        compact8 = re.fullmatch(r"((?:19|20)\d{2})(\d{2})(\d{2})", s)
         if en or rev:
             month, day, year = en.groups() if en else (rev[2], rev[1], rev[3])
             names = "january february march april may june july august september october november december".split()
@@ -17,8 +18,21 @@ def utc(value):
             d = datetime.datetime(int(year), months.index(month[:3].lower()) + 1, int(day))
         elif zh:
             d = datetime.datetime(*map(int, zh.groups()))
+        elif compact8:
+            d = datetime.datetime(int(compact8[1]), int(compact8[2]), int(compact8[3]))
+        elif len(s) >= 11 and re.search(r"[A-Za-z]{3}", s) and re.search(r"\b(?:19|20)\d{2}\b", s) and (
+            re.search(r"^(?:mon|tue|wed|thu|fri|sat|sun)\b", s, re.I)
+            or re.search(r"\d{1,2}:\d{2}", s)
+            or re.search(r"(?:GMT|UTC|[+-]\d{4})\s*$", s, re.I)
+        ):
+            import email.utils
+            parsed = email.utils.parsedate_to_datetime(s)
+            if parsed is None:
+                return ""
+            d = parsed
         elif len(s) >= 10:
-            d = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+            iso = re.sub(r"(\.\d{6})\d+", r"\1", s.replace("Z", "+00:00"))
+            d = datetime.datetime.fromisoformat(iso)
         else:
             return ""
         if not d.tzinfo:
@@ -28,7 +42,7 @@ def utc(value):
             .isoformat(timespec="microseconds" if d.microsecond else "seconds")
             .replace("+00:00", "Z")
         )
-    except (ValueError, OverflowError):
+    except (ValueError, TypeError, OverflowError):
         return ""
 
 

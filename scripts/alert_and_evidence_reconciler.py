@@ -32,7 +32,7 @@ _EXTENDED_WHITELIST = (
     + r"|(?<!\d)(?P<ym>(?:19|20)\d\d[-/年]\d{1,2}月?)(?!\d)"
     + r"|(?<!\d)(?P<yrange>(?:19|20)\d\d\s*[-–—至]\s*(?:19|20)\d{2})(?!\d)"
     + r"|(?<!\d)\d+\s*[-–]?\s*(?:天|日|days?(?![A-Za-z])|小时|hours?(?![A-Za-z]))"
-    + r"|(?:lookback(?:_days)?\s*[:=]?\s*\d+|retry_count\s*[:=]?\s*\d+|(?:status_code|http_status|状态码)\s*[:=]?\s*[1-5]\d\d)"
+    + r"|(?:lookback(?:_days)?\s*(?:[:=]|为|是)?\s*\d+|retry_count\s*(?:[:=]|为|是)?\s*\d+|(?:status_code|http_status|状态码)\s*(?:[:=]|为|是)?\s*[1-5]\d\d)"
     + r"|(?<![A-Za-z0-9_=])(?:COVID-?19|SARS-CoV-2|RoB\s*2|ROBINS-I|AMSTAR-2|QUADAS-2|[A-Z]{2,6}-\d+[A-Za-z0-9-]*)(?![A-Za-z0-9_])"
 )
 _MD_HEADING_NUM_RE = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]+\d+(?:\.\d+)*\.?[ \t]+")

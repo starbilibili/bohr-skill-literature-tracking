@@ -110,7 +110,11 @@ def export(inv, p, d, n, r):
 
 
 def chain(x):
-    return f"[{x['id']}] {x['text']} [{compact([x.get('anchor')] + as_list(x.get('anchors')))}]"
+    ancs = []
+    for a in [x.get("anchor")] + as_list(x.get("anchors")):
+        if a and a not in ancs:
+            ancs.append(a)
+    return f"[{x['id']}] {x['text']} [{compact(ancs)}]"
 
 
 def _flat(v):
@@ -178,10 +182,24 @@ def report(inv, p, d, r, draft, s, append, rollback):
     adv_lines = [
         f"- {_flat(item)}" for item in d["advisory_issues"]
     ] or ["- 无提示性异常。"]
-    alert_lines = [
-        f"- {x['canonical_work_id']} {x['title']} · {x['screening_rationale']}（原因: {_flat(x['reason_codes'])}）[{x['evidence_anchor']}] “{x['evidence_quote']}”"
-        for x in r["alerts"]
-    ] or ["- 本窗口无拟提醒或待复核条目。"]
+    cluster_by_cw = {x["canonical_work_id"]: x for x in as_list(d.get("clusters"))}
+    alert_lines = []
+    for x in r["alerts"]:
+        cl = cluster_by_cw.get(x["canonical_work_id"], {})
+        aid_lbl = x.get("alert_id") or "PENDING"
+        v_chain = (cl.get("version_chain_from") or "—") + "→" + (cl.get("version_chain_to") or "—")
+        q_terms = "、".join(cl.get("matched_query_terms") or []) or "—"
+        cwid = x["canonical_work_id"]
+        ttl = x["title"]
+        rat = x["screening_rationale"]
+        rc = _flat(x["reason_codes"])
+        ea = x["evidence_anchor"]
+        eq = x["evidence_quote"]
+        alert_lines.append(
+            f"- [{aid_lbl}] {cwid} {ttl} · {rat}（版本链: {v_chain}；命中词: {q_terms}；原因: {rc}）[{ea}] “{eq}”"
+        )
+    if not alert_lines:
+        alert_lines = ["- 本窗口无拟提醒或待复核条目。"]
     ans_lines = [
         f"- [{a.get('id', 'Q')}] {a.get('text', '')} [{compact([a.get('anchor')] + as_list(a.get('anchors')))}] “{a.get('quote', '')}”"
         for a in r["answers"]
@@ -223,7 +241,12 @@ def report(inv, p, d, r, draft, s, append, rollback):
     unresolved_health = [x for x in as_list(inv.get("feed_health_states")) if not x.get("resolved")]
     resolved_health = [x for x in as_list(inv.get("feed_health_states")) if x.get("resolved")]
     corrupt_cnt = len(as_list(d.get("corrupt_or_unparseable")))
-    unknown_clock_ids = [x["canonical_work_id"] for x in as_list(d.get("clusters")) if x.get("clock_basis") == "unknown"]
+    pending_cids_cov = [x["canonical_work_id"] for x in as_list(d.get("clusters")) if x.get("human_review_required")]
+    snap_unknown_cids = [
+        x["canonical_work_id"]
+        for x in as_list(d.get("clusters"))
+        if x.get("clock_basis") == "unknown" and not x.get("human_review_required") and x.get("lifecycle_category") != "out_of_scope_noise"
+    ]
     missing_pub = sum(1 for fields in r["missing_metadata_fields"].values() if "published_date" in fields)
     missing_idx = sum(1 for fields in r["missing_metadata_fields"].values() if "indexed_date" in fields)
     missing_doi = sum(1 for fields in r["missing_metadata_fields"].values() if "doi" in fields)
@@ -232,10 +255,12 @@ def report(inv, p, d, r, draft, s, append, rollback):
         if (issue_rows or unresolved_health or corrupt_cnt)
         else "当前无未恢复边界阻塞，已记录重试均已恢复。"
     )
+    snap_unk_txt = compact(snap_unknown_cids) if snap_unknown_cids else "无"
+    pend_cov_txt = compact(pending_cids_cov) if pending_cids_cov else "无"
     coverage_lines = [
         f"- 批次来源覆盖：已解析增量来源 {feed_cov}；隔离保留本地引用图边 {ref_edges_cnt} 条（仅作非权威局部上下文，禁作主文献或已读证据）。",
         f"- 故障与完整性风险：来源异常 {len(issue_rows)} 项、未恢复健康状态 {len(unresolved_health)} 项、已恢复重试 {len(resolved_health)} 项、损坏拒收行 {corrupt_cnt} 条。{fault_tail}",
-        f"- 元数据与时钟盲区：规范文献中缺失 published_date {missing_pub} 篇、缺失 indexed_date {missing_idx} 篇、缺失 doi {missing_doi} 篇；时钟依据为 unknown 的条目 {compact(unknown_clock_ids) if unknown_clock_ids else '无'}（日期不明条目已隔离至待人工复核）。",
+        f"- 元数据与时钟盲区：规范文献中缺失 published_date {missing_pub} 篇、缺失 indexed_date {missing_idx} 篇、缺失 doi {missing_doi} 篇；日期待人工复核条目 {pend_cov_txt} 已单列隔离，依托快照强标识穿透判定的无日期更新/已见条目 {snap_unk_txt}。",
     ]
 
     def _cat_brief(cat_name, cap=6):
@@ -296,14 +321,19 @@ def report(inv, p, d, r, draft, s, append, rollback):
         + "\n".join(promo_lines)
         + "\n\n### 工单问答\n"
         + "\n".join(ans_lines),
-        "条目守恒与补回\n补回按入库时点核对。待审单列，不计入推送。\n" + s,
+        "条目守恒与补回\n补回按入库时点核对。待审单列，不计入推送。\n"
+        + f"- 守恒验算：Raw({c['total_raw_candidates']}) = Works({c['total_canonical_works']}) + Merged({c['within_batch_dedup_merged_count']}) + Corrupt({c['corrupt_or_unparseable_count']})；"
+        + f"Works({c['total_canonical_works']}) = Pushes({c['total_alert_push_items']}) + Seen({c['already_seen_suppressed_count']}) + Noise({c['out_of_scope_noise_count']}) + Held({c['pending_date_review_count']})。\n"
+        + s,
         "范围与人工核查\n仅覆盖本地快照，提醒不构成科学结论。未实际发送。\n"
         + "\n".join(unc_lines)
-        + "\n- 待人工复核："
+        + "\n- 待人工复核（未晋升至 next_watermark_snapshot.json）："
         + review_ids
         + "\n\n### 下一窗口检索与水位行动建议\n"
         + "\n".join(next_window_lines),
-        "回放与证据\n~~~mermaid\nflowchart LR\n Snapshot --> Merge --> Lifecycle --> Queue\n Lifecycle --> Review\n Queue --> Checkpoint\n~~~\n"
+        "回放与证据\n~~~mermaid\nflowchart LR\n"
+        + f" Snapshot[\"Raw {c['total_raw_candidates']}\"] --> Merge[\"Works {c['total_canonical_works']} / Merged {c['within_batch_dedup_merged_count']}\"] --> Lifecycle[\"Push {c['total_alert_push_items']} / Seen {c['already_seen_suppressed_count']}\"] --> Checkpoint[\"Watermark {wm['window_end_utc'][:10]}\"]\n"
+        + f" Lifecycle --> Review[\"Held {c['pending_date_review_count']} / Noise {c['out_of_scope_noise_count']}\"]\n~~~\n"
         + rb_line,
     ]
     if append:
@@ -563,6 +593,7 @@ def _prioritize_alerts(items):
     ordered = []
     seen = set()
     remaining = True
+    round_idx = 0
     while remaining:
         remaining = False
         for c in cats:
@@ -571,7 +602,7 @@ def _prioritize_alerts(items):
             if pos >= len(rows):
                 continue
             remaining = True
-            step = weights.get(c, 1)
+            step = 1 if round_idx == 0 else weights.get(c, 1)
             taken = 0
             while pos < len(rows) and taken < step:
                 x = rows[pos][1]
@@ -582,6 +613,7 @@ def _prioritize_alerts(items):
                     ordered.append(x)
                     taken += 1
             cursors[c] = pos
+        round_idx += 1
     return ordered
 
 
@@ -1023,7 +1055,8 @@ def compact_result(
         n_total_alerts = len(cur_alerts)
         n_cats = len({as_dict(x).get("lifecycle_category") for x in cur_alerts if as_dict(x).get("lifecycle_category")})
         floor_alerts = max(min_al, min(n_cats, n_total_alerts))
-        _binary_search_prefix(cur, "incremental_alerts", cur_alerts, floor_alerts, schema, notes, baseline_states, target_bytes, promo)
+        tier5_budget = max(1024, target_bytes - 160) if isinstance(cur.get("change_records"), list) else target_bytes
+        _binary_search_prefix(cur, "incremental_alerts", cur_alerts, floor_alerts, schema, notes, baseline_states, tier5_budget, promo)
         kept_alerts = len(cur.get("incremental_alerts", []))
         if kept_alerts < n_total_alerts and isinstance(cur.get("change_records"), list):
             note = f"compacted incremental_alerts {kept_alerts}/{n_total_alerts} salient-first (full in {INDEX_RESULT_FULL_REL})"

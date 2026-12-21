@@ -177,7 +177,7 @@ def _fail(ctx, subcmd, acc, next_cmd, quiet=False):
     write(ctx["work"] / f"{subcmd}_errors.json", acc.to_dict())
     try:
         _ensure_state(ctx)
-        ctx["manager"].record_step_fail(subcmd, acc, next_cmd=next_cmd)
+        ctx['manager'].record_step_fail(subcmd, acc, next_cmd=next_cmd)
     except (OSError, ValueError):
         pass
     _runner_trace(ctx, subcmd, "blocked", 2)
@@ -188,7 +188,7 @@ def _fail(ctx, subcmd, acc, next_cmd, quiet=False):
 
 
 def _run_script(ctx, script_name, extra_args=(), timeout=240):
-    cmd = [sys.executable, "-B", str(SCRIPTS / f"{script_name}.py"), "--work", str(ctx["work"])]
+    cmd = [sys.executable, "-B", str(SCRIPTS / f"{script_name}.py"), "--work", str(ctx['work'])]
     cmd.extend(str(x) for x in extra_args)
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=ENV, check=False)
 
@@ -202,7 +202,7 @@ def cmd_bootstrap(ctx, args):
     if ctx["input"].is_dir():
         for idx, p in enumerate(sorted(ctx["input"].rglob("*")), 1):
             if p.is_file() and not p.is_symlink():
-                assets.append({"asset_id": f"A{idx:03d}", "path": str(p.relative_to(ctx["input"]))})
+                assets.append({"asset_id": f"A{idx:03d}", "path": str(p.relative_to(ctx['input']))})
             if idx >= 200:
                 break
     next_cmd = entry_cmd("inventory")
@@ -492,9 +492,9 @@ def _build_plan_skeleton(ctx, inv, case, nodes):
         "missing_date_policy": "hold_for_manual_or_advisory",
     }
     if inv["previous_snapshot_refs"]:
-        wm["previous_snapshot_ref"] = inv["previous_snapshot_refs"][0]
+        wm["previous_snapshot_ref"] = inv['previous_snapshot_refs'][0]
     else:
-        wm["baseline_mode"] = "cold_start_initial_snapshot"
+        wm['baseline_mode'] = "cold_start_initial_snapshot"
 
     ev_list = []
     seen_anchors = set()
@@ -530,9 +530,38 @@ def _build_plan_skeleton(ctx, inv, case, nodes):
     return plan_skel, control_nodes
 
 
+_STRUCTURAL_LINE_RE = re.compile(
+    r"^(?:[\[\]{},]+|\"[^\"]+\"\s*:\s*[\[{]+\s*,?)$"
+)
+
+
+def _is_structural_quote(q):
+    s = (q or "").strip()
+    if not s or len(s) < 3:
+        return True
+    return bool(_STRUCTURAL_LINE_RE.fullmatch(s))
+
+
 def _pick_verbatim_quote(text, preferred=""):
-    if preferred and len(preferred.strip()) >= 2 and quote_in_text(preferred, text):
+    if preferred and len(preferred.strip()) >= 2 and not _is_structural_quote(preferred) and quote_in_text(preferred, text):
         return preferred
+    lines_clean = [ln.strip() for ln in text.splitlines() if ln.strip() and not _is_structural_quote(ln.strip())]
+    for s in lines_clean:
+        if not s.startswith("#") and len(s) >= 4:
+            return s[:140]
+    for s in lines_clean:
+        if len(s) >= 4:
+            return s[:140]
+    for m in re.finditer(r"\"([^\"]{4,120})\"", text):
+        cand = m.group(1).strip()
+        if cand and not _is_structural_quote(cand) and not re.fullmatch(r"[a-z_]+", cand):
+            return cand
+    for m in re.finditer(r"\"(status|code|error|title|doi|name)\"\s*:\s*\"([^\"]{2,100})\"", text, re.I):
+        frag = f"\"{m.group(1)}\":\"{m.group(2)}\""
+        if quote_in_text(frag, text):
+            return frag
+        if quote_in_text(m.group(2), text):
+            return m.group(2)
     for ln in text.splitlines():
         s = ln.strip()
         if s and not s.startswith("{"):
@@ -552,7 +581,7 @@ def _pick_version_evidence(r, inv, nodes):
         f_dump = dump(facts)
         txt = nodes[anchor]["text"]
         cands = []
-        for k in ("arxiv_id", "arxiv", "eprint", "doi", "do", "version", "update_type", "version_state", "title"):
+        for k in ("arxiv_id", "arxiv", "eprint", "id", "url", "doi", "do", "version", "update_type", "version_state", "title"):
             v = facts.get(k) or facts.get(k.upper())
             if isinstance(v, str) and v.strip():
                 cands.append(v.strip())
@@ -596,8 +625,8 @@ def _collect_schema_requirements(schema):
             continue
         req.update(as_list(s_node.get("required")))
         if "if" in s_node and "then" in s_node:
-            if_node = deref(s_node["if"], schema)
-            then_node = deref(s_node["then"], schema)
+            if_node = deref(s_node['if'], schema)
+            then_node = deref(s_node['then'], schema)
             st_prop = as_dict(as_dict(if_node.get("properties")).get("status"))
             if (
                 not st_prop
@@ -612,6 +641,58 @@ def _collect_schema_requirements(schema):
     return all_req, extra_req, extra_schemas, sorted(on_complete - _BASE_CONTRACT_FIELDS)
 
 
+def _format_work_rationale(r):
+    cat = r["lifecycle_category"]
+    terms = "、".join(r.get("matched_query_terms") or [])
+    merged = r.get("merged_raw_ids") or []
+    vfrom = r.get("version_chain_from") or "—"
+    vto = r.get("version_chain_to") or "—"
+    pub = r.get("published_date_utc") or ""
+    idx = r.get("indexed_date_utc") or ""
+    codes = "、".join(r.get("reason_codes") or [])
+    if cat == "retraction_or_withdrawal_alert":
+        clock_note = f"入库时钟 {idx}" if idx else "当前撤稿通知未附独立日期，依托历史快照强标识匹配（SNAPSHOT_MATCH）"
+        return f"撤稿穿透告警（{vfrom} → {vto}）：{clock_note}触发 RETRACTION_BYPASS 穿透已见抑制，优先隔离告警（{codes}）。"
+    if cat == "preprint_to_journal_upgrade":
+        if pub or idx:
+            clock_note = f"双时钟（发表 {pub or '—'} / 入库 {idx or '—'}）"
+        else:
+            clock_note = "当前期刊正式版更新未附独立日期，依托快照强标识关联（SNAPSHOT_MATCH）"
+        return f"预印本转期刊正式版（{vfrom} → {vto}）：{clock_note}触发 JOURNAL_UPGRADE 串联版本链（{codes}）。"
+    if cat == "erratum_or_version_revision":
+        clock_note = f"入库时钟 {idx}" if idx else "依托快照版本比对（SNAPSHOT_MATCH）"
+        return f"版本修订/勘误更新（{vfrom} → {vto}）：{clock_note}检出 VERSION_CHANGED，需复核更新字段原句（{codes}）。"
+    if cat == "lagged_backfill_new_to_user":
+        return f"跨窗滞后补回（发表 {pub or '—'} / 入库 {idx or '—'}）：命中主题词 {terms or '订阅条件'}，依 indexed_date 回溯窗口检出（{codes}）。"
+    if cat == "missing_date_ambiguous":
+        miss = "、".join(r.get("missing_metadata_fields") or ["日期"])
+        cwid = r["canonical_work_id"]
+        return f"日期待人工复核（{cwid}）：命中主题词 {terms or '订阅条件'}，因缺失关键字段（{miss}）依 DATE_UNCERTAIN 单列待审且暂不并入基线。"
+    merge_note = "（批内归并 " + ", ".join(merged) + "）" if len(merged) > 1 else ""
+    cb = r["clock_basis"]
+    return f"窗口内新发表（发表 {pub or '—'} / 入库 {idx or '—'}）：命中主题词 {terms or '订阅条件'}{merge_note}，依 {cb} 判定为新增推送（{codes}）。"
+
+
+def _pick_distinct_node(candidates, used_anchors, nodes, preferred_terms=()):
+    for cand in candidates:
+        a = cand if isinstance(cand, str) else cand.get("anchor", "")
+        if not a or a not in nodes or a in used_anchors:
+            continue
+        q = _pick_verbatim_quote(nodes[a]["text"])
+        if not _is_structural_quote(q):
+            return a, q
+    for a, node in nodes.items():
+        if a in used_anchors or node.get("in_references"):
+            continue
+        txt = node.get("text", "")
+        if preferred_terms and not any(t.lower() in txt.lower() for t in preferred_terms):
+            continue
+        q = _pick_verbatim_quote(txt)
+        if not _is_structural_quote(q):
+            return a, q
+    return "", ""
+
+
 def _build_payload_skeleton(ctx, inv, p, d, case, nodes):
     works = d["clusters"]
     alerts_src = [r for r in works if not r["suppress_push"] or r["human_review_required"]]
@@ -621,7 +702,7 @@ def _build_payload_skeleton(ctx, inv, p, d, case, nodes):
         eq = _pick_verbatim_quote(nodes[ea]["text"], r.get("title", ""))
         item = {
             "canonical_work_id": r["canonical_work_id"],
-            "screening_rationale": "命中订阅条件，生命周期判定为 " + r["lifecycle_category"] + "（依据 " + r["clock_basis"] + "）。",
+            "screening_rationale": _format_work_rationale(r),
             "evidence_anchor": ea,
             "evidence_quote": eq,
         }
@@ -633,104 +714,220 @@ def _build_payload_skeleton(ctx, inv, p, d, case, nodes):
         rationales.append(item)
 
     suppressed_notes = [
-        r["canonical_work_id"] + " (" + r["lifecycle_category"] + ")"
+        r["canonical_work_id"] + " (" + r["lifecycle_category"] + ": " + "、".join(r.get("reason_codes") or []) + ")"
         for r in works
         if r["suppress_push"] and not r["human_review_required"]
     ]
     review_items = [
-        r["canonical_work_id"] + " 缺失发表或索引日期待人工复核"
+        r["canonical_work_id"] + " 缺失发表或索引日期待人工复核（DATE_UNCERTAIN）"
         for r in works
         if r["human_review_required"]
     ]
     disclosures = limits(inv, d)
 
     controls = {x["asset_id"] for x in inv["assets"] if x["role"] in ("control_meta", "subscription_policy")}
-    control_nodes = [n for n in nodes.values() if n["asset_id"] in controls]
+    control_nodes = [n for n in nodes.values() if n["asset_id"] in controls and not n.get("in_references")]
+    rec_nodes = [n for n in nodes.values() if n["asset_id"] not in controls and not n.get("in_references")]
     first_ctrl = p["evidence"][0] if p.get("evidence") else (
         {"anchor": control_nodes[0]["anchor"], "quote": _pick_verbatim_quote(control_nodes[0]["text"])}
         if control_nodes else {"anchor": "", "quote": ""}
     )
-    rec_nodes = [n for n in nodes.values() if n["asset_id"] not in controls]
-    health_anchor = next(
-        (n["anchor"] for n in rec_nodes if "rate_limited" in n["text"] or "status" in n["text"]),
-        first_ctrl["anchor"],
-    )
-    health_quote = _pick_verbatim_quote(nodes[health_anchor]["text"]) if health_anchor in nodes else first_ctrl["quote"]
-    alert_anchor = rationales[0]["evidence_anchor"] if rationales else first_ctrl["anchor"]
-    alert_quote = rationales[0]["evidence_quote"] if rationales else first_ctrl["quote"]
-    hold_anchor = next(
-        (x["evidence_anchor"] for x in rationales if any(r["canonical_work_id"] == x["canonical_work_id"] and r["human_review_required"] for r in works)),
-        alert_anchor,
-    )
-    hold_quote = _pick_verbatim_quote(nodes[hold_anchor]["text"]) if hold_anchor in nodes else first_ctrl["quote"]
-
-    claim_specs = [
-        ("C01", CATEGORIES[0], "订阅范围与双时钟水位均限定在本地输入快照。", first_ctrl["anchor"], first_ctrl["quote"]),
-        ("C02", CATEGORIES[1], "已完整盘点输入资产哈希与健康故障状态。", health_anchor, health_quote),
-        ("C03", CATEGORIES[2], "归并采用强标识优先及标题作者年份弱匹配核对。", first_ctrl["anchor"], first_ctrl["quote"]),
-        ("C04", CATEGORIES[3], "版本升级、勘误与撤稿提醒均已绑定原始更新证据。", alert_anchor, alert_quote),
-        ("C05", CATEGORIES[4], "原始条目、规范文献与提醒计数严格守恒且待审单列。", hold_anchor, hold_quote),
-        ("C06", CATEGORIES[5], "仅评估本地快照并保留可验证回滚，提醒不构成科学结论。", first_ctrl["anchor"], first_ctrl["quote"]),
-    ]
-    claims = [
-        {"id": cid, "category": cat, "text": txt, "anchor": anc, "quote": qt}
-        for cid, cat, txt, anc, qt in claim_specs
-    ]
 
     c = d["lifecycle_counts"]
     win = p["watermark_policy"]
     hist_refs = inv.get("previous_snapshot_refs") or []
+    rat_by_cw = {x["canonical_work_id"]: x for x in rationales}
+
+    used_anchors = set()
+    c1_a = first_ctrl["anchor"]
+    c1_q = first_ctrl["quote"]
+    if c1_a:
+        used_anchors.add(c1_a)
+    base_txt = "基线 " + ", ".join(hist_refs) if hist_refs else "冷启动模式 cold_start_initial_snapshot"
+    sub_topic = p["subscription_topic"]
+    wstart = win["window_start_utc"]
+    wend = win["window_end_utc"]
+    lbd = win.get("lookback_days", 14)
+    c1_txt = f"订阅主题「{sub_topic}」限定本地快照与双时钟窗口 {wstart} 至 {wend}（lookback_days={lbd}，{base_txt}）。"
+
+    health_assets = {x["asset_id"] for x in inv["assets"] if x["role"] == "retry_or_import_state"}
+    health_cands = [n["anchor"] for n in rec_nodes if n["asset_id"] in health_assets] + [
+        n["anchor"] for n in rec_nodes if any(tok in n["text"].lower() for tok in ("recovered", "rate_limited", "timeout", "retry_count", "schema_drift"))
+    ] + [n["anchor"] for n in rec_nodes]
+    c2_a, c2_q = _pick_distinct_node(health_cands, used_anchors, nodes)
+    if c2_a in nodes:
+        for kw in ("recovered", "rate_limited", "timeout", "schema_drift", "permission_denied", "retry_count"):
+            for ln in nodes[c2_a]["text"].splitlines():
+                ls = ln.strip()
+                if kw in ls.lower() and not _is_structural_quote(ls) and len(ls) <= 140:
+                    c2_q = ls
+                    break
+            if kw in c2_q.lower():
+                break
+    if not c2_a:
+        c2_a, c2_q = first_ctrl["anchor"], first_ctrl["quote"]
+    else:
+        used_anchors.add(c2_a)
+    feed_ids = "、".join(x["asset_id"] for x in inv["assets"] if x["role"] == "incremental_feed_batch") or "无"
+    unresolved_cnt = sum(1 for x in inv.get("feed_health_states", []) if not x.get("resolved"))
+    n_corrupt = c["corrupt_or_unparseable_count"]
+    if disclosures or unresolved_cnt:
+        c2_txt = f"已盘点增量来源 {feed_ids}，存在边界异常/未恢复状态需披露并限为 partial，损坏 {n_corrupt}。"
+    else:
+        c2_txt = f"已盘点增量来源 {feed_ids} 哈希与导入健康状态，无未恢复边界阻塞，损坏 {n_corrupt}。"
+
+    merged_works = [r for r in works if len(r.get("merged_raw_ids", [])) > 1]
+    dedup_cands = [a for r in merged_works for a in r.get("anchors", [])] + [a for r in works for a in r.get("anchors", [])]
+    c3_a, c3_q = _pick_distinct_node(dedup_cands, used_anchors, nodes)
+    if not c3_a:
+        c3_a, c3_q = first_ctrl["anchor"], first_ctrl["quote"]
+    else:
+        used_anchors.add(c3_a)
+    m_desc = "、".join(r['canonical_work_id'] + "(" + ", ".join(r['merged_raw_ids']) + ")" for r in merged_works[:3])
+    c3_txt = (
+        f"强标识优先归并去重：候选总数 {c['total_raw_candidates']} 归并后形成规范文献 {c['total_canonical_works']}，"
+        f"批内合并 {c['within_batch_dedup_merged_count']}" + (f"（含 {m_desc}）" if m_desc else "") + "。"
+    )
+
+    prio_cats = (
+        "retraction_or_withdrawal_alert",
+        "preprint_to_journal_upgrade",
+        "erratum_or_version_revision",
+        "lagged_backfill_new_to_user",
+        "brand_new_publication",
+    )
+    push_sorted = sorted(
+        [r for r in works if not r["suppress_push"]],
+        key=lambda r: (prio_cats.index(r["lifecycle_category"]) if r["lifecycle_category"] in prio_cats else 9, r["canonical_work_id"]),
+    )
+    c4_anchors, c4_quotes = [], []
+    seen_cats = set()
+    for r in push_sorted:
+        if r["lifecycle_category"] in seen_cats and len(c4_anchors) >= 1:
+            continue
+        rat = rat_by_cw.get(r["canonical_work_id"])
+        if not rat:
+            continue
+        ea = rat["evidence_anchor"]
+        if ea in nodes and ea not in c4_anchors and (ea not in used_anchors or not c4_anchors):
+            c4_anchors.append(ea)
+            c4_quotes.append(rat["evidence_quote"])
+            seen_cats.add(r["lifecycle_category"])
+        if len(c4_anchors) >= 3:
+            break
+    if not c4_anchors:
+        c4_a, c4_q = _pick_distinct_node([n["anchor"] for n in rec_nodes], used_anchors, nodes)
+        c4_anchors = [c4_a or first_ctrl["anchor"]]
+        c4_quotes = [c4_q or first_ctrl["quote"]]
+    used_anchors.update(c4_anchors)
+    c4_lbls = "、".join(r['alert_id'] + "(" + r['canonical_work_id'] + ":" + r['lifecycle_category'] + ")" for r in push_sorted[:4])
+    c4_txt = (
+        f"生命周期告警共计提醒 {c['total_alert_push_items']}"
+        f"（撤稿 {c['retraction_alert_count']}、升级 {c['preprint_upgrade_count']}、"
+        f"修订 {c['erratum_revision_count']}、补回 {c['lagged_backfill_count']}、新刊 {c['brand_new_count']}）"
+        + (f"，含 {c4_lbls}" if c4_lbls else "") + "。"
+    )
+
+    cons_works = [r for r in works if r['human_review_required'] or r['lifecycle_category'] in ("already_seen_duplicate", "out_of_scope_noise")]
+    cons_cands = [a for r in cons_works for a in r.get("anchors", [])] + [
+        n["anchor"] for n in rec_nodes if n["asset_id"] in set(hist_refs)
+    ] + [n["anchor"] for n in rec_nodes]
+    c5_a, c5_q = _pick_distinct_node(cons_cands, used_anchors, nodes)
+    if not c5_a:
+        c5_a, c5_q = c4_anchors[0], c4_quotes[0]
+    else:
+        used_anchors.add(c5_a)
+    c5_txt = (
+        f"严格守恒对账：候选 {c['total_raw_candidates']} = 规范 {c['total_canonical_works']} + 批内合并 {c['within_batch_dedup_merged_count']} + 损坏 {c['corrupt_or_unparseable_count']}；"
+        f"抑制 {c['already_seen_suppressed_count']}、噪声 {c['out_of_scope_noise_count']}、待审 {c['pending_date_review_count']}。"
+    )
+
+    prose_assets = {x["asset_id"] for x in inv["assets"] if x["format"] in ("md", "txt", "pdf")}
+    c6_cands = (
+        [n["anchor"] for n in control_nodes if n["asset_id"] in prose_assets and n["anchor"] not in used_anchors]
+        + [n["anchor"] for n in nodes.values() if n["asset_id"] in prose_assets and not n.get("in_references") and n["anchor"] not in used_anchors]
+        + [n["anchor"] for n in control_nodes if n["anchor"] not in used_anchors]
+        + [n["anchor"] for n in nodes.values() if not n.get("in_references") and n["anchor"] not in used_anchors]
+    )
+    c6_a, c6_q = _pick_distinct_node(c6_cands, used_anchors, nodes)
+    if not c6_a:
+        c6_a, c6_q = first_ctrl["anchor"], first_ctrl["quote"]
+    else:
+        used_anchors.add(c6_a)
+    c6_txt = "仅基于只读本地快照回放与可验证回滚检查，引用图边仅作非权威上下文，提醒不构成科学结论。"
+
+    claims = [
+        {"id": "C01", "category": CATEGORIES[0], "text": c1_txt, "anchor": c1_a, "quote": c1_q},
+        {"id": "C02", "category": CATEGORIES[1], "text": c2_txt, "anchor": c2_a, "quote": c2_q},
+        {"id": "C03", "category": CATEGORIES[2], "text": c3_txt, "anchor": c3_a, "quote": c3_q},
+        {
+            "id": "C04",
+            "category": CATEGORIES[3],
+            "text": c4_txt,
+            "anchor": c4_anchors[0],
+            "quote": c4_quotes[0],
+            **({"anchors": c4_anchors, "quotes": c4_quotes} if len(c4_anchors) > 1 else {}),
+        },
+        {"id": "C05", "category": CATEGORIES[4], "text": c5_txt, "anchor": c5_a, "quote": c5_q},
+        {"id": "C06", "category": CATEGORIES[5], "text": c6_txt, "anchor": c6_a, "quote": c6_q},
+    ]
+
     schema, _ = contract(case)
     _, extra_req, extra_schemas, _ = _collect_schema_requirements(schema)
 
-    push_items = [r for r in works if not r["suppress_push"]]
-    rat_by_cw = {x["canonical_work_id"]: x for x in rationales}
     answers = []
     for key, qs in case.items():
         if "question" in key and isinstance(qs, list):
             for j, q in enumerate(qs):
                 qid = as_dict(q).get("id") or as_dict(q).get("question_id") or f"{key}.{j + 1}"
                 qtxt = scalar(as_dict(q).get("question") or q).lower()
-                ans_anchors = [first_ctrl["anchor"]] if first_ctrl["anchor"] else []
-                ans_quotes = [first_ctrl["quote"]] if first_ctrl["quote"] else []
+                ans_anchors = []
+                ans_quotes = []
                 if any(tok in qtxt for tok in ("baseline", "snapshot", "fault", "rate", "boundary", "recover", "基线", "快照", "故障", "限流")):
                     snap_desc = (
-                        f"已比对历史基线快照 {', '.join(hist_refs)}"
+                        "已对照历史基线快照 " + ", ".join(hist_refs)
                         if hist_refs
-                        else "本次为冷启动初始快照（无历史基线）"
+                        else "本次为冷启动初始快照（cold_start_initial_snapshot，无历史基线）"
                     )
-                    if disclosures:
-                        f_desc = "存在未恢复边界故障: " + ", ".join(
-                            f"{as_dict(x).get('asset_id')}:{as_dict(x).get('code')}" for x in disclosures[:4]
-                        )
-                    else:
-                        f_desc = "本地导入状态已核验，当前无未恢复边界故障"
+                    f_desc = (
+                        "存在未恢复边界异常（" + ", ".join(x['code'] for x in disclosures) + "）"
+                        if disclosures
+                        else "本地导入重试状态均已恢复，无未恢复边界阻塞"
+                    )
+                    if c2_a and c2_a not in ans_anchors:
+                        ans_anchors.append(c2_a)
+                        ans_quotes.append(c2_q)
+                    if c1_a and c1_a not in ans_anchors:
+                        ans_anchors.append(c1_a)
+                        ans_quotes.append(c1_q)
                     ans_text = (
                         f"{snap_desc}；{f_desc}。"
-                        f"候选总数 {c['total_raw_candidates']}，规范文献 {c['total_canonical_works']}；所有判定仅基于本地快照。"
+                        f"候选总数 {c['total_raw_candidates']}，规范文献 {c['total_canonical_works']}，损坏 {c['corrupt_or_unparseable_count']}；所有判定仅基于本地快照。"
                     )
                 else:
                     bits = []
-                    for r in push_items[:5]:
+                    for r in push_sorted[:6]:
                         cw = r["canonical_work_id"]
                         t = scalar(r.get("title")).strip()
-                        ea = rat_by_cw.get(cw, {}).get("evidence_anchor", "")
-                        lbl = f"{r['alert_id']}({r['lifecycle_category']}"
+                        rat = rat_by_cw.get(cw, {})
+                        ea = rat.get("evidence_anchor", "")
+                        vinfo = (r.get('version_chain_from') or '—') + "→" + (r.get('version_chain_to') or '—')
+                        lbl = r['alert_id'] + f"({cw}/" + r['lifecycle_category'] + f":{vinfo}"
                         if t and 8 <= len(t) <= 100 and quote_in_text(t, nodes.get(ea, {}).get("text", "")):
                             lbl += f":「{t}」)"
                         else:
                             lbl += ")"
                         bits.append(lbl)
-                        rat = rat_by_cw.get(cw)
-                        if rat and rat["evidence_anchor"] not in ans_anchors:
-                            ans_anchors.append(rat["evidence_anchor"])
+                        if rat and ea and ea not in ans_anchors:
+                            ans_anchors.append(ea)
                             ans_quotes.append(rat["evidence_quote"])
-                    detail = ("提醒包括 " + "、".join(bits) + "。") if bits else ""
+                    detail = ("重点告警包括 " + "、".join(bits) + "。") if bits else ""
                     ans_text = (
-                        f"窗口 {win['window_start_utc']} 至 {win['window_end_utc']}："
-                        f"候选总数 {c['total_raw_candidates']}，规范文献 {c['total_canonical_works']}，"
-                        f"新增提醒 {c['total_alert_push_items']}，待复核 {c['pending_date_review_count']}。"
-                        f"{detail}所有判定仅基于本地快照。"
+                        f"窗口 {wstart} 至 {wend}（回溯 {lbd} 天）："
+                        f"候选 {c['total_raw_candidates']}，归并后 {c['total_canonical_works']}，"
+                        f"新增提醒 {c['total_alert_push_items']}（新刊 {c['brand_new_count']}、补回 {c['lagged_backfill_count']}、"
+                        f"升级 {c['preprint_upgrade_count']}、修订 {c['erratum_revision_count']}、撤稿 {c['retraction_alert_count']}），"
+                        f"待审 {c['pending_date_review_count']}。{detail}所有判定仅基于本地快照。"
                     )
                 ans_obj = {
                     "id": qid,
@@ -751,7 +948,7 @@ def _build_payload_skeleton(ctx, inv, p, d, case, nodes):
         if accepts_str:
             fault_note = "存在未恢复边界故障。" if disclosures else "本地导入状态已恢复，无未恢复边界故障。"
             val = (
-                f"本地快照 {win['window_start_utc']} 至 {win['window_end_utc']}："
+                f"本地快照 {wstart} 至 {wend}："
                 f"候选总数 {c['total_raw_candidates']}，规范文献 {c['total_canonical_works']}，"
                 f"新增提醒 {c['total_alert_push_items']}，历史抑制 {c['already_seen_suppressed_count']}，"
                 f"范围外噪声 {c['out_of_scope_noise_count']}，待复核 {c['pending_date_review_count']}；"
@@ -761,6 +958,12 @@ def _build_payload_skeleton(ctx, inv, p, d, case, nodes):
             if isinstance(max_len, int) and max_len > 0 and len(val) > max_len:
                 val = f"本地快照：候选 {c['total_raw_candidates']}，规范 {c['total_canonical_works']}，提醒 {c['total_alert_push_items']}。"[:max_len]
             contract_values[k] = val
+        elif ty == "array" or (isinstance(ty, list) and "array" in ty):
+            contract_values[k] = [x["alert_id"] + ":" + x["canonical_work_id"] for x in push_sorted[:5]]
+        elif ty == "object" or (isinstance(ty, list) and "object" in ty):
+            contract_values[k] = {"window_end_utc": wend, "total_alert_push_items": c["total_alert_push_items"]}
+        elif ty == "boolean":
+            contract_values[k] = not bool(disclosures)
 
     uncertainty = ["仅限本地快照与给定水位窗口，未执行在线检索或全文精读，提醒不构成科学结论。"]
     if case.get("missing"):
@@ -776,6 +979,7 @@ def _build_payload_skeleton(ctx, inv, p, d, case, nodes):
         "uncertainty": uncertainty,
         "contract_values": contract_values,
     }
+
 
 def cmd_plan(ctx, args):
     acc = ErrorAccumulator("plan")
@@ -950,12 +1154,32 @@ def cmd_reconcile(ctx, args):
         n_can = c.get("total_canonical_works", 0)
         n_alt = c.get("total_alert_push_items", 0)
         n_pen = c.get("pending_date_review_count", 0)
+        p_obj = load(ctx["work"] / "watch_plan.json") if (ctx["work"] / "watch_plan.json").is_file() else {}
+        inv_obj = load(ctx["work"] / "watch_inventory.json") if (ctx["work"] / "watch_inventory.json").is_file() else {}
+        wm = p_obj.get("watermark_policy") or {}
+        hist_refs = inv_obj.get("previous_snapshot_refs") or []
+        mode_note = ("增量基线 " + ", ".join(hist_refs)) if hist_refs else "冷启动基线 cold_start_initial_snapshot"
+        feed_names = "、".join(x["asset_id"] for x in inv_obj.get("assets", []) if x.get("role") == "incremental_feed_batch") or "无"
+        sub_t = p_obj.get("subscription_topic", "—")
+        ws = wm.get("window_start_utc", "—")
+        we = wm.get("window_end_utc", "—")
+        lb = wm.get("lookback_days", 14)
+        n_mer = c.get("within_batch_dedup_merged_count", 0)
+        n_cor = c.get("corrupt_or_unparseable_count", 0)
+        n_bn = c.get("brand_new_count", 0)
+        n_lb = c.get("lagged_backfill_count", 0)
+        n_pu = c.get("preprint_upgrade_count", 0)
+        n_er = c.get("erratum_revision_count", 0)
+        n_rt = c.get("retraction_alert_count", 0)
+        n_seen = c.get("already_seen_suppressed_count", 0)
+        n_noise = c.get("out_of_scope_noise_count", 0)
         scaffold_lines = [
-            "# 增量文献追踪说明",
+            "# 增量文献追踪研判摘要",
             "",
-            "- 本轮分析仅覆盖只读本地输入快照与当前水位窗口。",
-            f"- 候选总数 {n_raw}，规范文献 {n_can}，新增提醒 {n_alt}，待复核 {n_pen}。",
-            "- 提醒仅供人工筛查，不构成科学定论或全网覆盖声明。",
+            f"- 订阅范围与水位：{sub_t}，窗口 {ws} 至 {we}（lookback_days={lb}，{mode_note}）。",
+            f"- 来源覆盖与对账：本地增量来源 {feed_names}，候选总数 {n_raw}，规范文献 {n_can}，批内合并 {n_mer}，损坏 {n_cor}。",
+            f"- 生命周期间质分布：新增提醒 {n_alt}（新刊 {n_bn}、补回 {n_lb}、升级 {n_pu}、修订 {n_er}、撤稿 {n_rt}），抑制 {n_seen}，噪声 {n_noise}，待复核 {n_pen}。",
+            "- 边界声明：提醒仅覆盖只读本地输入快照，仅供人工筛查，不构成科学定论或全网实时覆盖。",
             "",
         ]
         scaffold_txt = "\n".join(scaffold_lines)
@@ -975,12 +1199,12 @@ def cmd_reconcile(ctx, args):
     payload = load(p_path)
     hits = has_placeholder_guard(payload)
     acc.check(not hits, "PLACEHOLDER_IN_PAYLOAD", f"Banned placeholders: {hits[:5]}", path="$.payload", fix_hint="Remove TODO/TBD/FIXME markers.")
-    draft = (ctx["work"] / "draft.md").read_text(encoding="utf-8") if (ctx["work"] / "draft.md").is_file() else ""
+    draft = (ctx['work'] / "draft.md").read_text(encoding="utf-8") if (ctx["work"] / "draft.md").is_file() else ""
     if draft:
         dhits = has_placeholder_guard(draft)
         acc.check(not dhits, "PLACEHOLDER_IN_DRAFT", f"Banned placeholders in draft.md: {dhits[:5]}", path="$.draft")
 
-    r, snippet = reconcile_acc(ctx["work"], payload, draft, acc)
+    r, snippet = reconcile_acc(ctx['work'], payload, draft, acc)
     if acc.has_errors or r is None:
         return _fail(ctx, "reconcile", acc, entry_cmd("reconcile", "--payload \"" + str(p_path) + "\""), quiet)
 
@@ -1012,8 +1236,8 @@ def cmd_compile(ctx, args):
         acc.check(not dhits, "PLACEHOLDER_IN_DRAFT", f"Draft contains banned placeholders: {dhits[:5]}", path="$.draft")
         doclaims = overclaim_guard(dtxt)
         acc.check(not doclaims, "OVERCLAIM_IN_DRAFT", f"Overclaim in draft: {doclaims[:5]}", path="$.draft")
-    p_skel = ctx["work"] / "payload_skeleton.json"
-    a_pay = ctx["work"] / "alert_payload.json"
+    p_skel = ctx['work'] / "payload_skeleton.json"
+    a_pay = ctx['work'] / "alert_payload.json"
     if not (ctx["work"] / "reconciled_alerts.json").is_file() or not a_pay.is_file():
         acc.add(
             "RECONCILE_MISSING",
