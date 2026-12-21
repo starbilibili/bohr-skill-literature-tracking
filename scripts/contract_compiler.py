@@ -197,10 +197,84 @@ def report(inv, p, d, r, draft, s, append, rollback):
         f"original_sha256={rollback.get('original_sha256', '—')}"
     )
 
+    c = d["lifecycle_counts"]
+    prev_refs = as_list(inv.get("previous_snapshot_refs"))
+    prev_works = as_list(inv.get("previous_snapshot"))
+    prev_ends = as_list(inv.get("previous_window_ends"))
+    prev_end_txt = _flat(prev_ends) if prev_ends else "—"
+    lookback = wm.get("lookback_days", 14)
+    if prev_refs:
+        baseline_lines = [
+            f"- 基线快照对照：关联历史水位 {_flat(prev_refs)}（上一窗口终点 {prev_end_txt}，基线条目 {len(prev_works)} 条）；当前窗口 {wm['window_start_utc']} 至 {wm['window_end_utc']}，indexed_date 回溯 {lookback} 天。",
+            f"- 增量转化结构：原始候选 {c['total_raw_candidates']} 条经批内跨源归并 {c['within_batch_dedup_merged_count']} 条与拒收损坏 {c['corrupt_or_unparseable_count']} 条后形成规范文献 {c['total_canonical_works']} 篇；待推送提醒 {c['total_alert_push_items']} 条（新刊 {c['brand_new_count']}、补回 {c['lagged_backfill_count']}、预印本升级 {c['preprint_upgrade_count']}、修订 {c['erratum_revision_count']}、撤稿 {c['retraction_alert_count']}），抑制未变更重复 {c['already_seen_suppressed_count']} 条、过滤范围外噪声 {c['out_of_scope_noise_count']} 条、待人工复核 {c['pending_date_review_count']} 条。",
+        ]
+    else:
+        baseline_lines = [
+            f"- 冷启动基线模式：当前为 cold_start_initial_snapshot（无历史水位基线），窗口 {wm['window_start_utc']} 至 {wm['window_end_utc']}（indexed_date 回溯 {lookback} 天）计数仅反映本地快照初次盘点。",
+            f"- 盘点分布结构：原始候选 {c['total_raw_candidates']} 条经批内归并 {c['within_batch_dedup_merged_count']} 条与拒收损坏 {c['corrupt_or_unparseable_count']} 条后形成规范文献 {c['total_canonical_works']} 篇；拟入初始清单 {c['total_alert_push_items']} 条（新刊 {c['brand_new_count']}、补回 {c['lagged_backfill_count']}、升级 {c['preprint_upgrade_count']}、修订 {c['erratum_revision_count']}、撤稿 {c['retraction_alert_count']}），过滤噪声 {c['out_of_scope_noise_count']} 条、待审 {c['pending_date_review_count']} 条。",
+        ]
+
+    feed_assets = [x for x in as_list(inv.get("assets")) if x.get("role") == "incremental_feed_batch"]
+    feed_cov = "、".join(
+        f"{x['asset_id']}({x.get('format', '—')}:{x.get('records', 0)}条)"
+        for x in feed_assets
+    ) or "无"
+    ref_edges_cnt = len(as_list(inv.get("reference_graph_edges")))
+    unresolved_health = [x for x in as_list(inv.get("feed_health_states")) if not x.get("resolved")]
+    resolved_health = [x for x in as_list(inv.get("feed_health_states")) if x.get("resolved")]
+    corrupt_cnt = len(as_list(d.get("corrupt_or_unparseable")))
+    unknown_clock_ids = [x["canonical_work_id"] for x in as_list(d.get("clusters")) if x.get("clock_basis") == "unknown"]
+    missing_pub = sum(1 for fields in r["missing_metadata_fields"].values() if "published_date" in fields)
+    missing_idx = sum(1 for fields in r["missing_metadata_fields"].values() if "indexed_date" in fields)
+    missing_doi = sum(1 for fields in r["missing_metadata_fields"].values() if "doi" in fields)
+    fault_tail = (
+        "存在未恢复边界或限流阻断，当前批次不可宣称完整覆盖，需补抓复核。"
+        if (issue_rows or unresolved_health or corrupt_cnt)
+        else "当前无未恢复边界阻塞，已记录重试均已恢复。"
+    )
+    coverage_lines = [
+        f"- 批次来源覆盖：已解析增量来源 {feed_cov}；隔离保留本地引用图边 {ref_edges_cnt} 条（仅作非权威局部上下文，禁作主文献或已读证据）。",
+        f"- 故障与完整性风险：来源异常 {len(issue_rows)} 项、未恢复健康状态 {len(unresolved_health)} 项、已恢复重试 {len(resolved_health)} 项、损坏拒收行 {corrupt_cnt} 条。{fault_tail}",
+        f"- 元数据与时钟盲区：规范文献中缺失 published_date {missing_pub} 篇、缺失 indexed_date {missing_idx} 篇、缺失 doi {missing_doi} 篇；时钟依据为 unknown 的条目 {compact(unknown_clock_ids) if unknown_clock_ids else '无'}（日期不明条目已隔离至待人工复核）。",
+    ]
+
+    def _cat_brief(cat_name, cap=6):
+        hits = [
+            f"{x['canonical_work_id']}({x.get('version_chain_from') or '—'}→{x.get('version_chain_to') or '—'}: {as_str(x.get('title'))[:48]})"
+            for x in as_list(d.get("clusters"))
+            if x.get("lifecycle_category") == cat_name
+        ]
+        if not hits:
+            return "无"
+        head = "；".join(hits[:cap])
+        return head + (f" …(+{len(hits) - cap})" if len(hits) > cap else "")
+
+    promo_lines = [
+        f"- 撤稿穿透告警（retraction_or_withdrawal_alert，共 {c['retraction_alert_count']} 条）：{_cat_brief('retraction_or_withdrawal_alert')}。触发 RETRACTION_BYPASS 穿透历史已读，需优先隔离下游引用或实验方案。",
+        f"- 预印本转正式期刊版（preprint_to_journal_upgrade，共 {c['preprint_upgrade_count']} 条）：{_cat_brief('preprint_to_journal_upgrade')}。已串联历史预印本与期刊正式版（VoR），后续采信应以正式版为准。",
+        f"- 勘误与版本修订（erratum_or_version_revision，共 {c['erratum_revision_count']} 条）：{_cat_brief('erratum_or_version_revision')}。请对照更新字段原句复核修订内容。",
+        f"- 双时钟滞后补回对比：本窗新发表 {c['brand_new_count']} 条与早前发表但本窗补回 {c['lagged_backfill_count']} 条并存；后者若仅按 published_date 过滤将漏检，依赖 indexed_date 回溯窗口得以检出。",
+    ]
+
+    pending_cids = [x["canonical_work_id"] for x in as_list(d.get("clusters")) if x.get("human_review_required")]
+    adv_txt = _flat(d.get("advisory_issues")) if d.get("advisory_issues") else "无"
+    retry_tail = (
+        "存在未解决来源异常或损坏记录，须先按 retry_idempotency_key 重试补抓并复核后再闭合本窗口。"
+        if (issue_rows or unresolved_health or corrupt_cnt)
+        else "若需调整召回，请先核查零命中与排除词边界后再增量调优检索式。"
+    )
+    next_window_lines = [
+        f"- 水位推进与回溯重叠：请勿直接覆盖旧基线，须人工验收后将输出目录 next_watermark_snapshot.json（终点 {wm['window_end_utc']}）晋升为下一窗口 previous_snapshot.json，并保留 indexed_date 的 {lookback} 天回溯重叠以覆盖跨窗延迟入库。",
+        f"- 待审与元数据补齐：当前待人工核查条目为 {compact(pending_cids) if pending_cids else '无'}；建议优先补齐缺失日期与强标识（DOI/arXiv）后再并入基线。",
+        f"- 检索式与排除增量调优：当前检索式 `{p['boolean_query']}` 与排除词 {_flat(p.get('exclusion_terms'))} 过滤噪声 {c['out_of_scope_noise_count']} 条、批内跨源归并 {c['within_batch_dedup_merged_count']} 条（提示性冲突：{adv_txt}）；{retry_tail}",
+    ]
+
     sections = [
         "订阅与双时钟\n"
         + f"- 订阅主题：{p['subscription_topic']}\n- 检索式：`{p['boolean_query']}`\n\n"
         + _table(["水位参数", "取值"], wm_rows)
+        + "\n\n### 基线对照与增量变化研判\n"
+        + "\n".join(baseline_lines)
         + ("\n\n" + draft if draft else ""),
         "来源与缺失\n"
         + _table(["资产ID", "路径", "角色", "格式", "记录数", "编码/状态"], asset_rows)
@@ -209,20 +283,26 @@ def report(inv, p, d, r, draft, s, append, rollback):
         + "\n\n### 健康状态\n"
         + (_table(["资产ID", "已解决", "详情"], health_rows) if health_rows else "- 无额外健康状态。")
         + "\n\n### 缺失元数据字段\n"
-        + (_table(["规范ID", "缺失字段"], missing_rows) if missing_rows else "- 无缺失字段。"),
+        + (_table(["规范ID", "缺失字段"], missing_rows) if missing_rows else "- 无缺失字段。")
+        + "\n\n### 覆盖率与来源风险研判\n"
+        + "\n".join(coverage_lines),
         "归并与版本链\n强标识优先，弱匹配核对作者、年份和标题。\n\n"
         + _table(["规范ID", "原始记录", "生命周期", "版本链", "原因码", "时钟依据"], cluster_rows)
         + "\n\n"
         + "\n".join(adv_lines),
         "提醒与待审\n"
         + "\n".join(alert_lines)
+        + "\n\n### 撤稿穿透、预印本升级与版本演进研判\n"
+        + "\n".join(promo_lines)
         + "\n\n### 工单问答\n"
         + "\n".join(ans_lines),
         "条目守恒与补回\n补回按入库时点核对。待审单列，不计入推送。\n" + s,
         "范围与人工核查\n仅覆盖本地快照，提醒不构成科学结论。未实际发送。\n"
         + "\n".join(unc_lines)
         + "\n- 待人工复核："
-        + review_ids,
+        + review_ids
+        + "\n\n### 下一窗口检索与水位行动建议\n"
+        + "\n".join(next_window_lines),
         "回放与证据\n~~~mermaid\nflowchart LR\n Snapshot --> Merge --> Lifecycle --> Queue\n Lifecycle --> Review\n Queue --> Checkpoint\n~~~\n"
         + rb_line,
     ]
