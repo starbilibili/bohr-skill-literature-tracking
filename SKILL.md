@@ -19,7 +19,7 @@ Never chain with `;`/`&&`/`||`; never use apply_patch.
 One `skill_runner.py` call per turn (`<= 3200` stdout chars).
 Budget 64 req / 900s; final reply `<= 400` tokens.
 
-## 2 Stage 1: Path Probe & run-auto（首轮基线）
+## 2 Step 1: Path Probe & run-auto（主路径）
 
 Run `run-auto` first with clean POSIX fallback:
 
@@ -55,13 +55,17 @@ python3 -B "$R" run-auto --work "$W" --input "$I" --output "$O"
   plan -> execute --rollback-verify -> reconcile -> compile -> audit.
 - Supports JSON/JSONL/NDJSON, Atom/RSS/PubMed XML, BibTeX, RIS,
   CSV/TSV, XLSX, MD tables, and PDF inputs in `$I`.
-- Add --stdlib-only for stdlib sandboxes; use inventory
-  --exclude <rel> then run-auto --resume-from plan if excluding.
+- Outputs plan_skeleton.json, skeleton_hints.json,
+  payload_skeleton.json, report.md, result.json,
+  and final_reply_brief.md.
+- Add --stdlib-only for stdlib sandboxes; exclusions:
+  bootstrap, inventory --exclude <rel>, then run-auto --resume-from plan.
 
-## 3 Stage 2: Targeted Deep Inspect（深度核查）
+## 3 Step 2: Optional Inspect & Refine（按需核查）
 
-Do NOT stop after Stage 1. Run 1-2 targeted inspect calls
-(avoid bundling >2 large flags; check `--clusters --faults`):
+Only if needed (extra_required_contract_fields, custom questions,
+exclusions, or verifying pending/fault records), run 1-2 bounded
+inspect checks (max 3200 chars; no --questions, no -h):
 
 ```sh
 export S="${S:-/skills/weekly-skill}" I="${I:-/input}" W="${W:-/app/work}" O="${O:-/app/output}" R="$S/scripts/skill_runner.py"
@@ -71,46 +75,37 @@ python3 -B "$R" inspect --work "$W" --task --clusters --faults --max-chars 3200
 Flags: --summary, --list, --snapshot, --clusters, --faults,
 --skeleton-hints, --plan, --payload, --report, --ref-graph,
 --state, --contract, --case, --task, --feed ID, --record R01,
---search TERM, --regex PAT, --offset N --limit 20,
---include-references.
-Check critical retraction, upgrade, fault, or pending records
-via `--record` when `pending_date_review_count > 0` or faults exist.
-
-## 4 Stage 3: Bespoke Draft & Re-Reconcile（精修重编译）
-
-Generate pre-verified `$W/draft.md` and refine only if needed:
+--search TERM, --regex PAT, --offset N --limit 20, --include-references.
+If editing `$W/payload_skeleton.json` or `$W/draft.md`,
+always finish downstream compile+audit via:
 
 ```sh
-python3 -B "$R" reconcile --work "$W" --scaffold-draft
-python3 -B "$R" run-auto --work "$W" --resume-from reconcile --payload "$W/payload_skeleton.json" --draft-report "$W/draft.md"
+python3 -B "$R" run-auto --work "$W" --resume-from reconcile --payload "$W/payload_skeleton.json"
 ```
 
-- Claims `C01..C06` bind distinct non-structural anchors (`C04`
-  multi-anchor); rationales cite real clock/snapshot/version facts.
-- Answer every `questions` item directly with verbatim quotes;
-  fill all `extra_required_contract_fields`.
-- Prose rule (`draft.md`/answers/claims): write `lookback_days=14`
-  or `14 天`; prefix bare counts with exact labels (`候选`/`规范`/
-  `提醒`/`抑制`/`噪声`/`待审`/`合并`/`损坏`); no TODO/dump().
+- Plan edit: `--resume-from plan --plan "$W/plan_skeleton.json"`.
+- Prose rule: write `lookback_days=14` or `14 天`; prefix bare
+  counts with labels (`候选`/`规范`/`提醒`/`抑制`/`噪声`/`待审`/
+  `合并`/`损坏`) or match dates/IDs/quotes; no TODO/TBD/dump().
 
-## 5 Stage 4: Final Status & Budget Guard（终态验收）
+## 4 Step 3: Final Status & Budget Guard（终态验收）
 
 ```sh
 python3 -B "$R" status --work "$W"
 ```
 
-- Confirm `complete` (or honest `partial` on boundary faults)
-  & `8/8` gates after Stage 3 refinement
-  (`<= 12` cmds, `0` failed cmds).
-- Over 72,000 B: stratified compaction
-  keeps all categories & abnormal health
-  (`<= 72,000 B`), full at `$O/_index/result_full.json`.
-- Reply <= 400 tokens from `$O/final_reply_brief.md` + 6 `$O`
-  files: result.json, report.md, incremental_alerts_table.csv,
+- When run-auto + status show complete (or partial on boundary
+  faults) & 8/8 gates, finish from `$O/final_reply_brief.md`
+  (`<= 8` cmds, `0` failed).
+- If result.json > 72,000 B, stratified compaction keeps all
+  categories & abnormal health (`<= 72,000 B`), saving full
+  JSON at `$O/_index/result_full.json`.
+- Reply <= 400 tokens from `$O/final_reply_brief.md` + 6 `$O` files:
+  result.json, report.md, incremental_alerts_table.csv,
   dedup_and_lifecycle_audit.csv, tool_trace.json,
   final_reply_brief.md.
 
-## 6 5-Status Lifecycle & Dedup（生命周期）
+## 5 5-Status Lifecycle & Dedup（生命周期）
 
 | 语义状态 | lifecycle_category | 动作 |
 |---|---|---|
@@ -128,7 +123,7 @@ python3 -B "$R" status --work "$W"
 - Distinct DOIs never merge; split title_collision_distinct_works.
 - One lead per cluster; extras in within_batch_dedup_merged_count.
 
-## 7 Dual-Clock, Conservation & Provenance（双时钟与溯源）
+## 6 Dual-Clock, Conservation & Provenance（双时钟与溯源）
 
 - Clocks: indexed_date (incremental) vs published_date (pub).
 - UTC [start, end] default, or closed_open_with_snapshot_dedup.
@@ -138,12 +133,16 @@ python3 -B "$R" status --work "$W"
   cold_start_initial_snapshot; never claim historical delta.
 - Boolean: quote phrases; NOT > AND > OR; hard-filter
   exclusion_terms; verify zero-hit scope before relaxing.
-- Conservation: Raw = Works + Merged + Corrupt;
-  Works = Pushes + Seen + Noise + Held.
+- Conservation:
+  - 候选 = 规范 + 批内合并 + 损坏
+  - 规范 = 提醒 + 抑制 + 噪声 + 待审
 - Provenance: reference_graph, `# References` (in_references=True),
   Crossref reference[] are context only; never cite `:References:`.
 - Staging: hold next_watermark_snapshot.json until sign-off;
   --rollback-verify checks lossless replay safely.
+- report.md guidance: synthesize baseline diff vs cold-start,
+  feed coverage/faults/gaps, retraction/VoR/revision/backfill,
+  and next-window checkpoint actions with `[C01]` anchors.
 
 | 异常情形 | 处置动作 |
 |---|---|

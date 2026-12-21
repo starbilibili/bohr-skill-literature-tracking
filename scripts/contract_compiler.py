@@ -300,7 +300,7 @@ def report(inv, p, d, r, draft, s, append, rollback):
         + _table(["水位参数", "取值"], wm_rows)
         + "\n\n### 基线对照与增量变化研判\n"
         + "\n".join(baseline_lines)
-        + ("\n\n" + draft if draft else ""),
+        + ("\n\n" + re.sub(r"(?m)^# (?!#)", "### ", draft.strip()) if draft.strip() else ""),
         "来源与缺失\n"
         + _table(["资产ID", "路径", "角色", "格式", "记录数", "编码/状态"], asset_rows)
         + "\n\n### 来源异常\n"
@@ -322,8 +322,8 @@ def report(inv, p, d, r, draft, s, append, rollback):
         + "\n\n### 工单问答\n"
         + "\n".join(ans_lines),
         "条目守恒与补回\n补回按入库时点核对。待审单列，不计入推送。\n"
-        + f"- 守恒验算：Raw({c['total_raw_candidates']}) = Works({c['total_canonical_works']}) + Merged({c['within_batch_dedup_merged_count']}) + Corrupt({c['corrupt_or_unparseable_count']})；"
-        + f"Works({c['total_canonical_works']}) = Pushes({c['total_alert_push_items']}) + Seen({c['already_seen_suppressed_count']}) + Noise({c['out_of_scope_noise_count']}) + Held({c['pending_date_review_count']})。\n"
+        + f"- 守恒验算：候选 {c['total_raw_candidates']} = 规范 {c['total_canonical_works']} + 批内合并 {c['within_batch_dedup_merged_count']} + 损坏 {c['corrupt_or_unparseable_count']}；"
+        + f"规范 {c['total_canonical_works']} = 提醒 {c['total_alert_push_items']} + 抑制 {c['already_seen_suppressed_count']} + 噪声 {c['out_of_scope_noise_count']} + 待审 {c['pending_date_review_count']}。\n"
         + s,
         "范围与人工核查\n仅覆盖本地快照，提醒不构成科学结论。未实际发送。\n"
         + "\n".join(unc_lines)
@@ -332,8 +332,8 @@ def report(inv, p, d, r, draft, s, append, rollback):
         + "\n\n### 下一窗口检索与水位行动建议\n"
         + "\n".join(next_window_lines),
         "回放与证据\n~~~mermaid\nflowchart LR\n"
-        + f" Snapshot[\"Raw {c['total_raw_candidates']}\"] --> Merge[\"Works {c['total_canonical_works']} / Merged {c['within_batch_dedup_merged_count']}\"] --> Lifecycle[\"Push {c['total_alert_push_items']} / Seen {c['already_seen_suppressed_count']}\"] --> Checkpoint[\"Watermark {wm['window_end_utc'][:10]}\"]\n"
-        + f" Lifecycle --> Review[\"Held {c['pending_date_review_count']} / Noise {c['out_of_scope_noise_count']}\"]\n~~~\n"
+        + f" Snapshot[\"候选 {c['total_raw_candidates']}\"] --> Merge[\"规范 {c['total_canonical_works']} / 合并 {c['within_batch_dedup_merged_count']}\"] --> Lifecycle[\"提醒 {c['total_alert_push_items']} / 抑制 {c['already_seen_suppressed_count']}\"] --> Checkpoint[\"Watermark {wm['window_end_utc'][:10]}\"]\n"
+        + f" Lifecycle --> Review[\"待审 {c['pending_date_review_count']} / 噪声 {c['out_of_scope_noise_count']}\"]\n~~~\n"
         + rb_line,
     ]
     if append:

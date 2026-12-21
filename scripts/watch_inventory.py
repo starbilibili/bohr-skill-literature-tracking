@@ -117,12 +117,12 @@ def date_value(v):
         if parts:
             nums = [n for n in as_list(parts[0]) if n is not None and str(n).strip() != ""]
             if nums:
-                return "-".join(str(n).zfill(2) for n in nums)
+                return "-".join(str(n).zfill(2) if str(n).strip().isdigit() else str(n).strip() for n in nums)
         if v.get("year"):
             nums = [v.get("year"), v.get("month"), v.get("day")]
             nums = [n for n in nums if n is not None and str(n).strip() != ""]
             if nums:
-                return "-".join(str(n).zfill(2) for n in nums)
+                return "-".join(str(n).zfill(2) if str(n).strip().isdigit() else str(n).strip() for n in nums)
         v = v.get("date-time") or v.get("date") or v.get("timestamp")
     s = scalar(v).strip()
     if re.fullmatch(r"(?:19|20)\d{6}", s):

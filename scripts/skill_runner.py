@@ -645,8 +645,9 @@ def _format_work_rationale(r):
     cat = r["lifecycle_category"]
     terms = "、".join(r.get("matched_query_terms") or [])
     merged = r.get("merged_raw_ids") or []
-    vfrom = r.get("version_chain_from") or "—"
-    vto = r.get("version_chain_to") or "—"
+    _fv = lambda s: ("v" + s) if re.fullmatch(r"\d+", s or "") else (s or "—")
+    vfrom = _fv(r.get("version_chain_from"))
+    vto = _fv(r.get("version_chain_to"))
     pub = r.get("published_date_utc") or ""
     idx = r.get("indexed_date_utc") or ""
     codes = "、".join(r.get("reason_codes") or [])
@@ -771,8 +772,10 @@ def _build_payload_skeleton(ctx, inv, p, d, case, nodes):
     feed_ids = "、".join(x["asset_id"] for x in inv["assets"] if x["role"] == "incremental_feed_batch") or "无"
     unresolved_cnt = sum(1 for x in inv.get("feed_health_states", []) if not x.get("resolved"))
     n_corrupt = c["corrupt_or_unparseable_count"]
-    if disclosures or unresolved_cnt:
-        c2_txt = f"已盘点增量来源 {feed_ids}，存在边界异常/未恢复状态需披露并限为 partial，损坏 {n_corrupt}。"
+    if disclosures:
+        c2_txt = f"已盘点增量来源 {feed_ids}，存在边界异常需披露并限为 partial，损坏 {n_corrupt}。"
+    elif unresolved_cnt:
+        c2_txt = f"已盘点增量来源 {feed_ids} 哈希与导入健康状态，存在待跟进导入状态记录，损坏 {n_corrupt}。"
     else:
         c2_txt = f"已盘点增量来源 {feed_ids} 哈希与导入健康状态，无未恢复边界阻塞，损坏 {n_corrupt}。"
 
@@ -911,7 +914,8 @@ def _build_payload_skeleton(ctx, inv, p, d, case, nodes):
                         t = scalar(r.get("title")).strip()
                         rat = rat_by_cw.get(cw, {})
                         ea = rat.get("evidence_anchor", "")
-                        vinfo = (r.get('version_chain_from') or '—') + "→" + (r.get('version_chain_to') or '—')
+                        _fv = lambda s: ("v" + s) if re.fullmatch(r"\d+", s or "") else (s or "—")
+                        vinfo = _fv(r.get('version_chain_from')) + "→" + _fv(r.get('version_chain_to'))
                         lbl = r['alert_id'] + f"({cw}/" + r['lifecycle_category'] + f":{vinfo}"
                         if t and 8 <= len(t) <= 100 and quote_in_text(t, nodes.get(ea, {}).get("text", "")):
                             lbl += f":「{t}」)"
@@ -929,11 +933,13 @@ def _build_payload_skeleton(ctx, inv, p, d, case, nodes):
                         f"升级 {c['preprint_upgrade_count']}、修订 {c['erratum_revision_count']}、撤稿 {c['retraction_alert_count']}），"
                         f"待审 {c['pending_date_review_count']}。{detail}所有判定仅基于本地快照。"
                     )
+                fallback_a = first_ctrl["anchor"] or (rec_nodes[0]["anchor"] if rec_nodes else "")
+                fallback_q = first_ctrl["quote"] or (_pick_verbatim_quote(rec_nodes[0]["text"]) if rec_nodes else "")
                 ans_obj = {
                     "id": qid,
                     "text": ans_text,
-                    "anchor": ans_anchors[0] if ans_anchors else first_ctrl["anchor"],
-                    "quote": ans_quotes[0] if ans_quotes else first_ctrl["quote"],
+                    "anchor": ans_anchors[0] if ans_anchors else fallback_a,
+                    "quote": ans_quotes[0] if ans_quotes else fallback_q,
                 }
                 if len(ans_anchors) > 1:
                     ans_obj["anchors"] = ans_anchors
@@ -959,11 +965,32 @@ def _build_payload_skeleton(ctx, inv, p, d, case, nodes):
                 val = f"本地快照：候选 {c['total_raw_candidates']}，规范 {c['total_canonical_works']}，提醒 {c['total_alert_push_items']}。"[:max_len]
             contract_values[k] = val
         elif ty == "array" or (isinstance(ty, list) and "array" in ty):
-            contract_values[k] = [x["alert_id"] + ":" + x["canonical_work_id"] for x in push_sorted[:5]]
+            items_spec = deref(as_dict(spec.get("items")), schema)
+            if items_spec.get("type") == "object":
+                item_props = as_dict(items_spec.get("properties"))
+                arr = []
+                for x in push_sorted[:5]:
+                    obj = {"alert_id": x["alert_id"], "canonical_work_id": x["canonical_work_id"], "lifecycle_category": x["lifecycle_category"]}
+                    arr.append({pk: obj[pk] for pk in item_props if pk in obj} or obj)
+                contract_values[k] = arr
+            elif items_spec.get("type") in ("integer", "number"):
+                contract_values[k] = [c["total_alert_push_items"]]
+            else:
+                contract_values[k] = [x["alert_id"] + ":" + x["canonical_work_id"] for x in push_sorted[:5]]
         elif ty == "object" or (isinstance(ty, list) and "object" in ty):
             contract_values[k] = {"window_end_utc": wend, "total_alert_push_items": c["total_alert_push_items"]}
-        elif ty == "boolean":
-            contract_values[k] = not bool(disclosures)
+        elif ty in ("integer", "number") or (isinstance(ty, list) and ("integer" in ty or "number" in ty)):
+            contract_values[k] = c["total_alert_push_items"]
+        elif ty == "boolean" or (isinstance(ty, list) and "boolean" in ty):
+            kl = k.lower()
+            if kl.startswith(("no_", "zero_", "without_")) or any(tok in kl for tok in ("complete", "recovered", "healthy", "verified", "rollback", "clean", "all_ok")):
+                contract_values[k] = not bool(disclosures)
+            elif any(tok in kl for tok in ("fault", "error", "block", "unrecovered", "partial", "incomplete", "fail", "risk")):
+                contract_values[k] = bool(disclosures)
+            elif any(tok in kl for tok in ("review", "pending", "hold", "manual")):
+                contract_values[k] = bool(c.get("pending_date_review_count", 0))
+            else:
+                contract_values[k] = not bool(disclosures)
 
     uncertainty = ["仅限本地快照与给定水位窗口，未执行在线检索或全文精读，提醒不构成科学结论。"]
     if case.get("missing"):
@@ -1184,10 +1211,20 @@ def cmd_reconcile(ctx, args):
         ]
         scaffold_txt = "\n".join(scaffold_lines)
         write(ctx["work"] / "draft_scaffold.md", scaffold_txt)
-        if not (ctx["work"] / "draft.md").is_file():
-            write(ctx["work"] / "draft.md", scaffold_txt)
+        draft_p = ctx["work"] / "draft.md"
+        if not draft_p.is_file() or not draft_p.read_text(encoding="utf-8").strip():
+            write(draft_p, scaffold_txt)
         if not args.payload:
-            return _emit(ctx, "reconcile_scaffold", {"step": "reconcile_scaffold", "draft_path": "draft.md", "next_cmd": entry_cmd("reconcile", "--payload \"$W/payload_skeleton.json\"")}, quiet=quiet)
+            return _emit(
+                ctx,
+                "reconcile_scaffold",
+                {
+                    "step": "reconcile_scaffold",
+                    "draft_path": "draft.md",
+                    "next_cmd": entry_cmd("run-auto", "--resume-from reconcile --payload \"$W/payload_skeleton.json\" --draft-report \"$W/draft.md\""),
+                },
+                quiet=quiet,
+            )
 
     p_path = Path(args.payload) if args.payload else (
         ctx["work"] / "alert_payload.json" if (ctx["work"] / "alert_payload.json").is_file() else ctx["work"] / "payload_skeleton.json"
@@ -1199,7 +1236,11 @@ def cmd_reconcile(ctx, args):
     payload = load(p_path)
     hits = has_placeholder_guard(payload)
     acc.check(not hits, "PLACEHOLDER_IN_PAYLOAD", f"Banned placeholders: {hits[:5]}", path="$.payload", fix_hint="Remove TODO/TBD/FIXME markers.")
-    draft = (ctx['work'] / "draft.md").read_text(encoding="utf-8") if (ctx["work"] / "draft.md").is_file() else ""
+    d_arg = getattr(args, "draft_report", None)
+    d_path = Path(d_arg) if d_arg else (ctx["work"] / "draft.md")
+    draft = d_path.read_text(encoding="utf-8") if d_path.is_file() else ""
+    if d_arg and draft.strip() and d_path != (ctx["work"] / "draft.md"):
+        write(ctx["work"] / "draft.md", draft)
     if draft:
         dhits = has_placeholder_guard(draft)
         acc.check(not dhits, "PLACEHOLDER_IN_DRAFT", f"Banned placeholders in draft.md: {dhits[:5]}", path="$.draft")
@@ -1490,6 +1531,7 @@ def build_parser():
     add_common(rec_p)
     rec_p.add_argument("--scaffold-draft", action="store_true")
     rec_p.add_argument("--payload")
+    rec_p.add_argument("--draft-report")
 
     cmp_p = sub.add_parser("compile", help="Render 0-dump report.md, projected result.json, CSVs, and brief")
     add_common(cmp_p)
